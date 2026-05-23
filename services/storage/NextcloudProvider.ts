@@ -82,12 +82,7 @@ export class NextcloudProvider implements StorageProvider {
   }
 
   private getProxyAwareBaseUrl(): string {
-    const h = window.location.hostname;
-    // Si estamos en un entorno local, usamos el proxy de Vite
-    if (h === 'localhost' || h === '127.0.0.1' || h === '0.0.0.0' || h.startsWith('192.168.')) {
-      return '/nextcloud-api';
-    }
-    return this.baseUrl;
+    return '/nextcloud-api';
   }
 
   setBaseUrl(url: string) {

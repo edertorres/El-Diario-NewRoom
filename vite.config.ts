@@ -18,6 +18,11 @@ export default defineConfig(({ mode }) => {
           changeOrigin: true,
           rewrite: (path) => path.replace(/^\/api-preview/, ''),
         },
+        '/nextcloud-api': {
+          target: env.VITE_NEXTCLOUD_URL || process.env.VITE_NEXTCLOUD_URL || 'https://cloud.rreditores.com',
+          changeOrigin: true,
+          rewrite: (path) => path.replace(/^\/nextcloud-api/, ''),
+        },
       },
     },
     plugins: [react()],
