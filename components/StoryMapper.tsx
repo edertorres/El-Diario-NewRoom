@@ -6,6 +6,7 @@ import { rewriteContent, smartTrim, AiConfig } from '../services/gemini';
 import { uploadFile } from '../services/driveApi';
 import { getDriveConfig, getAppConfig } from '../services/driveService';
 import { googleAuth } from '../services/googleAuth';
+import { nextcloudAuth } from '../services/nextcloudAuth';
 import { storageManager } from '../services/storage/StorageManager';
 import DestinationFolderSelector from './DestinationFolderSelector';
 import { MonacoEditor } from './MonacoEditor';
@@ -1302,33 +1303,40 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
 
                   // Registrar log localmente (SQLite)
                   try {
-                    // Obtener usuario - intentar desde el estado primero
-                    let user = googleAuth.getUser();
+                    let userEmail = 'Usuario desconocido';
+                    const activeProviderId = storageManager.activeProvider.id;
 
-                    // Si no hay usuario, intentar obtenerlo directamente de la API si tenemos token
-                    if (!user || !user.email) {
-                      const accessToken = googleAuth.getAccessToken();
-                      if (accessToken) {
-                        try {
-                          const userInfoResponse = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
-                            headers: { 'Authorization': `Bearer ${accessToken}` }
-                          });
+                    if (activeProviderId === 'nextcloud') {
+                      const ncState = nextcloudAuth.getState();
+                      userEmail = ncState.user?.email || ncState.user?.displayName || ncState.user?.id || 'Usuario Nextcloud';
+                    } else {
+                      // Obtener usuario Google - intentar desde el estado primero
+                      let user = googleAuth.getUser();
 
-                          if (userInfoResponse.ok) {
-                            const userData = await userInfoResponse.json();
-                            user = {
-                              email: userData.email || '',
-                              name: userData.name || '',
-                              picture: userData.picture || ''
-                            };
+                      // Si no hay usuario, intentar obtenerlo directamente de la API si tenemos token
+                      if (!user || !user.email) {
+                        const accessToken = googleAuth.getAccessToken();
+                        if (accessToken) {
+                          try {
+                            const userInfoResponse = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
+                              headers: { 'Authorization': `Bearer ${accessToken}` }
+                            });
+
+                            if (userInfoResponse.ok) {
+                              const userData = await userInfoResponse.json();
+                              user = {
+                                email: userData.email || '',
+                                name: userData.name || '',
+                                picture: userData.picture || ''
+                              };
+                            }
+                          } catch (error) {
+                            console.error('[Log] Error obteniendo usuario:', error);
                           }
-                        } catch (error) {
-                          console.error('[Log] Error obteniendo usuario:', error);
                         }
                       }
+                      userEmail = user?.email || 'Usuario desconocido';
                     }
-
-                    const userEmail = user?.email || 'Usuario desconocido';
                     const nombrePlantilla = templateName || 'Carga manual';
                     const categoriaPlantilla = templateCategory || 'Sin categoría';
                     const carpetaDestino = folderPath || 'Carpeta no especificada';

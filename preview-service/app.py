@@ -768,10 +768,12 @@ async def create_log(entry: LogEntry):
         conn = sqlite3.connect(DB_PATH)
         cursor = conn.cursor()
         
-        # Si no viene timestamp, generarlo
+        # Si no viene timestamp, generarlo en la hora de Colombia (UTC-5)
         ts = entry.timestamp
         if not ts:
-            ts = time.strftime('%Y-%m-%d %H:%M:%S')
+            from datetime import datetime, timezone, timedelta
+            bogota_tz = timezone(timedelta(hours=-5))
+            ts = datetime.now(bogota_tz).strftime('%Y-%m-%d %H:%M:%S')
             
         cursor.execute(
             "INSERT INTO logs (timestamp, user_email, category, template, destination) VALUES (?, ?, ?, ?, ?)",
