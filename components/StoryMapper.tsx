@@ -1075,6 +1075,15 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
                       disabled={isUploading}
                       className="flex items-center gap-2 px-4 py-2 bg-purple-100 text-purple-700 rounded-lg font-medium text-xs hover:bg-purple-200 transition-colors disabled:opacity-50 disabled:cursor-not-allowed relative"
                     >
+                      {storageManager.activeProvider.id === 'nextcloud' ? (
+                        <>
+                          {isUploading ? <Loader2 className="animate-spin" size={14} /> : <Cloud size={14} />} Enviar a Nextcloud
+                        </>
+                      ) : (
+                        <>
+                          {isUploading ? <Loader2 className="animate-spin" size={14} /> : <Upload size={14} />} Enviar a Drive
+                        </>
+                      )}
                       {uploadedImages.length > 0 && (
                         <span className="absolute -top-1 -right-1 bg-green-500 text-white text-[10px] font-medium rounded-full w-4 h-4 flex items-center justify-center">
                           {uploadedImages.length}
