@@ -1018,7 +1018,7 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
             {!isFullScreen && (
               <div className="bg-indigo-50/50 border-b border-indigo-100 px-6 py-3 flex items-center justify-between shrink-0">
                 <div className="flex items-center gap-2">
-                  {storiesWithOverflow.length > 0 && (
+                  {/* storiesWithOverflow.length > 0 && (
                     <button
                       onClick={handleAutoTrimAll}
                       disabled={isProcessing}
@@ -1026,7 +1026,7 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
                     >
                       <Scissors size={14} /> Recortar {storiesWithOverflow.length} desbordamientos
                     </button>
-                  )}
+                  ) */}
                   <button
                     onClick={() => setIsFullScreen(true)}
                     className="flex items-center gap-2 px-4 py-2 bg-gray-100 text-gray-700 rounded-lg font-medium text-xs hover:bg-gray-200 transition-colors"
