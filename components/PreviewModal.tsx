@@ -158,6 +158,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({ isOpen, onClose, sto
                     if (imagesFolderId) {
                         formData.append('images_folder_id', imagesFolderId);
                     }
+                    formData.append('show_overflows', String(debugOverflow));
                     response = await fetch(`${previewApiUrl}/preview-typst-pro`, {
                         method: 'POST',
                         headers: { 'Authorization': authHeader },
@@ -185,23 +186,17 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({ isOpen, onClose, sto
                         setOverflowFrames([]);
                     }
                 } else if (previewType === 'typst-pro') {
-                    // Para Typst Pro, calculamos desbordes basados en conteo de palabras (como en el editor)
-                    // ya que el motor Typst no reporta desbordes nativos fácilmente.
-                    const countWordsShort = (text: string) => text.trim().split(/\s+/).filter(w => w.length > 0).length;
-
-                    const proOverflows: OverflowInfo[] = stories
-                        .filter(s => {
-                            const current = s.content.length;
-                            const limit = s.initialCharCount || 0;
-                            return current > limit && s.scriptLabel;
-                        })
-                        .map(s => ({
-                            name: s.scriptLabel || s.id,
-                            page: 1,
-                            overflow_chars: s.content.length - (s.initialCharCount || 0)
-                        }));
-
-                    setOverflowFrames(proOverflows);
+                    const overflowHeader = response.headers.get('X-Overflow-Frames');
+                    if (overflowHeader) {
+                        try {
+                            const parsed: OverflowInfo[] = JSON.parse(overflowHeader);
+                            setOverflowFrames(parsed);
+                        } catch {
+                            setOverflowFrames([]);
+                        }
+                    } else {
+                        setOverflowFrames([]);
+                    }
                 } else {
                     setOverflowFrames([]);
                 }

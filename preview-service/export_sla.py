@@ -307,9 +307,13 @@ def detect_overflows():
     """
     overflows = []
     try:
-        # Definir color rojo para marcadores si no existe
+        # Definir colores para marcadores si no existen
         try:
             scribus.defineColorRGB("_OverflowRed", 220, 38, 38)
+        except Exception:
+            pass
+        try:
+            scribus.defineColorRGB("_FrameGuide", 130, 130, 130)
         except Exception:
             pass
 
@@ -337,6 +341,22 @@ def detect_overflows():
                     
                     if not has_script_tag:
                         continue
+
+                    x, y = scribus.getPosition(item)
+                    w, h = scribus.getSize(item)
+
+                    # Reborde discreto para todos los frames etiquetados.
+                    try:
+                        guide = scribus.createRect(
+                            x - 0.35, y - 0.35, w + 0.7, h + 0.7,
+                            f"_ovf_guide_{item}"
+                        )
+                        scribus.setLineColor("_FrameGuide", guide)
+                        scribus.setLineWidth(0.25, guide)
+                        scribus.setFillColor("None", guide)
+                        scribus.setFillTransparency(1.0, guide)
+                    except Exception as e:
+                        sys.stdout.write(f"  ! Error creando guía frame {item}: {e}\n")
 
                     # textOverflows devuelve la cantidad de chars desbordados o 1 (booleano)
                     real_count = scribus.textOverflows(item)
@@ -378,47 +398,44 @@ def detect_overflows():
                     except Exception as e:
                         sys.stdout.write(f"  ! Error calculando palabras desborde {item}: {e}\n")
 
-                    x, y = scribus.getPosition(item)
-                    w, h = scribus.getSize(item)
-
-                    # --- Marcador visual: rectángulo rojo grueso alrededor del frame ---
+                    # --- Marcador visual: rectángulo rojo fino alrededor del frame ---
                     try:
                         marker = scribus.createRect(
-                            x - 2, y - 2, w + 4, h + 4,
+                            x - 0.75, y - 0.75, w + 1.5, h + 1.5,
                             f"_ovf_rect_{item}"
                         )
                         scribus.setLineColor("_OverflowRed", marker)
-                        scribus.setLineWidth(2.5, marker)
+                        scribus.setLineWidth(0.9, marker)
                         scribus.setFillColor("None", marker)
                         scribus.setFillTransparency(1.0, marker)
                     except Exception as e:
                         sys.stdout.write(f"  ! Error creando rect overflow {item}: {e}\n")
 
-                    # --- Marcador visual: banner "⚠ DESBORDE" grande y visible ---
-                    label_h = 16
-                    label_text = f"  \u26a0 DESBORDE: {item} (+{real_count} ch / {word_count} pal)  "
+                    # --- Indicador numérico pequeño ---
+                    label_w = min(max(24, len(str(real_count)) * 5 + 12), max(w, 24))
+                    label_h = 10
+                    label_text = f"+{real_count}"
                     try:
-                        # Fondo rojo semi-transparente
                         label_bg = scribus.createRect(
-                            x, y + h + 2, w, label_h,
+                            x + w - label_w, y + h - label_h, label_w, label_h,
                             f"_ovf_bg_{item}"
                         )
                         scribus.setFillColor("_OverflowRed", label_bg)
-                        scribus.setFillTransparency(0.15, label_bg)
+                        scribus.setFillTransparency(0.0, label_bg)
                         scribus.setLineColor("_OverflowRed", label_bg)
-                        scribus.setLineWidth(0.5, label_bg)
+                        scribus.setLineWidth(0.25, label_bg)
                     except Exception:
                         pass
 
                     try:
                         label = scribus.createText(
-                            x, y + h + 3, w, label_h,
+                            x + w - label_w + 1, y + h - label_h + 1, label_w - 2, label_h - 2,
                             f"_ovf_label_{item}"
                         )
                         scribus.setText(label_text, label)
-                        scribus.setFontSize(9, label)
+                        scribus.setFontSize(6.5, label)
                         scribus.setFont("DejaVu Sans Book", label)
-                        scribus.setTextColor("_OverflowRed", label)
+                        scribus.setTextColor("White", label)
                     except Exception as e:
                         sys.stdout.write(f"  ! Error creando label overflow {item}: {e}\n")
 

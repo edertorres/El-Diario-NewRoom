@@ -235,8 +235,9 @@ class StyleResolver:
         return func
 
 class IDMLToTypstProConverter:
-    def __init__(self, idml_path: str):
+    def __init__(self, idml_path: str, show_overflows: bool = True):
         self.idml_path = Path(idml_path)
+        self.show_overflows = show_overflows
         self.colors: Dict[str, dict] = {}
         self.para_styles: Dict[str, dict] = {}
         self.char_styles: Dict[str, dict] = {}
@@ -246,6 +247,7 @@ class IDMLToTypstProConverter:
         self.page_settings = {"width": 595.276, "height": 841.89}
         self.grid_settings = {"increment": 12.0, "start": 0.0}
         self.resolver: Optional[StyleResolver] = None
+        self.overflow_estimates: List[dict] = []
 
     def convert(self, output_typ: str):
         if not self.idml_path.exists():
@@ -393,6 +395,8 @@ class IDMLToTypstProConverter:
                 self._parse_frame(child, page_info, parent_transform, 'text')
             elif tag.endswith('Rectangle') or tag.endswith('Polygon') or tag.endswith('Oval'):
                 self._parse_frame(child, page_info, parent_transform, 'rect')
+            elif tag.endswith('GraphicLine'):
+                self._parse_frame(child, page_info, parent_transform, 'line')
 
     def _parse_frame(self, el: ET.Element, page_info: dict, parent_transform: List[float], ftype: str):
         pos = self._compute_pos(el, page_info, parent_transform)
@@ -407,6 +411,7 @@ class IDMLToTypstProConverter:
         if ftype == 'text':
             story_id = el.get('ParentStory', '').replace('Story_', '')
             pos['story_id'] = story_id
+            pos['label'] = self._extract_label(el) or story_id or el.get('Self', 'text')
             # Threading information to avoid duplication
             pos['prev_frame'] = el.get('PreviousTextFrame', 'n')
             pos['next_frame'] = el.get('NextTextFrame', 'n')
@@ -459,13 +464,23 @@ class IDMLToTypstProConverter:
                 # Resolvemos a ruta RELATIVA (Typst prefiere rutas relativas al CWD)
                 actual_rel_path = self._find_image_on_disk(idml_filename)
                 pos['file'] = actual_rel_path.replace('\\', '/')
+                pos['missing_file'] = not (self.idml_path.resolve().parent / pos['file']).exists()
                 logger.info(f"IDMLPro: Ruta final resuelta para Typst: '{pos['file']}'")
             else:
                 if el.tag.endswith('Oval'): pos['shape'] = 'oval'
                 elif el.tag.endswith('Polygon'): pos['shape'] = 'polygon'
                 else: pos['shape'] = 'rect'
+        elif ftype == 'line':
+            pos['type'] = 'line'
+            pos['shape'] = 'line'
         
         self.spreads.append(pos)
+
+    def _extract_label(self, el: ET.Element) -> str:
+        for kv in el.findall('.//KeyValuePair'):
+            if kv.get('Key') == 'Label' and kv.get('Value'):
+                return kv.get('Value', '').strip()
+        return ""
 
     def _find_image_on_disk(self, idml_ref: str) -> str:
         # Resolver a ruta absoluta para evitar problemas con paths relativos como '.' o ''
@@ -519,8 +534,14 @@ class IDMLToTypstProConverter:
         return {
             'x': tx + page_info['x_offset'], 'y': ty + page_info['y_offset'],
             'w': w, 'h': h, 'rotation': rotation,
-            'page': page_info['page_num'], 'anchors': anchors
+            'page': page_info['page_num'],
+            'anchors': anchors,
+            'path_open': self._is_open_path(el),
         }
+
+    def _is_open_path(self, el: ET.Element) -> bool:
+        gp = el.find('.//GeometryPathType')
+        return gp is not None and gp.get('PathOpen', '').lower() == 'true'
 
     def _apply_transform(self, x: float, y: float, mat: List[float]) -> Tuple[float, float]:
         a, b, c, d, tx, ty = mat
@@ -547,6 +568,7 @@ class IDMLToTypstProConverter:
         # Metric Normalization & Global Spacing suppression
         parts.append('#set text(lang: "es", hyphenate: true, font: "Heuristica", top-edge: 0.8em, bottom-edge: -0.2em)\n')
         parts.append('#set par(spacing: 0pt)\n')
+        parts.append(self._typst_helpers())
         
         used_p_styles = set()
         used_c_styles = set()
@@ -580,7 +602,8 @@ class IDMLToTypstProConverter:
             if s_code: parts.append(s_code)
             else: parts.append(f"#let {name}(it) = it\n")
             
-        parts.append("#let style_default(it) = it\n")
+        if "style_default" not in emitted_names:
+            parts.append("#let style_default(it) = it\n")
         
         current_p = 0
         for item in self.spreads:
@@ -601,15 +624,36 @@ class IDMLToTypstProConverter:
                 elif shape == 'polygon' and item.get('anchors'):
                     min_x = min(p[0] for p in item['anchors']); min_y = min(p[1] for p in item['anchors'])
                     pts = [f"({p[0]-min_x:.2f}pt, {p[1]-min_y:.2f}pt)" for p in item['anchors']]
-                    parts.append(f'#place(dx: {x:.2f}pt, dy: {y:.2f}pt)[#rotate({rot:.2f}deg, origin: top + left)[#polygon(fill: {fill}, stroke: {stroke_str}, {", ".join(pts)})]]')
+                    if item.get('path_open'):
+                        parts.append(f'#place(dx: {x:.2f}pt, dy: {y:.2f}pt)[#rotate({rot:.2f}deg, origin: top + left)[#path(fill: none, stroke: {stroke_str}, {", ".join(pts)})]]')
+                    else:
+                        parts.append(f'#place(dx: {x:.2f}pt, dy: {y:.2f}pt)[#rotate({rot:.2f}deg, origin: top + left)[#polygon(fill: {fill}, stroke: {stroke_str}, {", ".join(pts)})]]')
                 else:
                     parts.append(f'#place(dx: {x:.2f}pt, dy: {y:.2f}pt)[#rotate({rot:.2f}deg, origin: top + left)[#rect(width: {w:.2f}pt, height: {h:.2f}pt, fill: {fill}, stroke: {stroke_str})]]')
+
+            elif item['type'] == 'line':
+                stroke_w = item.get('stroke_weight', 0)
+                stroke_c = resolver.map_color(item.get('stroke_color', '') or item.get('fill_color', ''))
+                stroke_str = f"{stroke_w:.2f}pt + {stroke_c}" if stroke_w > 0 and stroke_c != 'none' else "0.25pt + black"
+                anchors = item.get('anchors') or []
+                if len(anchors) >= 2:
+                    min_x = min(p[0] for p in anchors); min_y = min(p[1] for p in anchors)
+                    pts = [f"({p[0]-min_x:.2f}pt, {p[1]-min_y:.2f}pt)" for p in anchors]
+                    parts.append(f'#place(dx: {x:.2f}pt, dy: {y:.2f}pt)[#rotate({rot:.2f}deg, origin: top + left)[#path(fill: none, stroke: {stroke_str}, {", ".join(pts)})]]')
             
             elif item['type'] == 'image':
                 stroke_w = item.get('stroke_weight', 0)
                 stroke_c = resolver.map_color(item.get('stroke_color', '')) if resolver else "none"
                 stroke_str = f"{stroke_w:.2f}pt + {stroke_c}" if stroke_w > 0 and stroke_c != 'none' else "none"
-                img_block = f'#image("{item.get("file")}", width: {w:.2f}pt, height: {h:.2f}pt, fit: "cover")'
+                if item.get('missing_file'):
+                    label = self._esc_typst_string(Path(item.get("file", "imagen")).name)
+                    img_block = (
+                        f'#rect(width: {w:.2f}pt, height: {h:.2f}pt, '
+                        f'fill: luma(94%), stroke: 0.5pt + luma(65%))'
+                        f'#place(center + horizon)[#text(size: 7pt, fill: luma(35%))[IMAGEN NO DISPONIBLE\\n{label}]]'
+                    )
+                else:
+                    img_block = f'#image("{item.get("file")}", width: {w:.2f}pt, height: {h:.2f}pt, fit: "cover")'
                 if stroke_str != 'none': img_block = f'#box(stroke: {stroke_str}, clip: true)[{img_block}]'
                 parts.append(f'#place(dx: {x:.2f}pt, dy: {y:.2f}pt)[#rotate({rot:.2f}deg, origin: top + left)[{img_block}]]')
                 
@@ -627,14 +671,69 @@ class IDMLToTypstProConverter:
                 stroke_str = f"{stroke_w:.2f}pt + {stroke_c}" if stroke_w > 0 and stroke_c != 'none' else "none"
                 
                 it, il, ib, ir = item.get('inset_top', 0), item.get('inset_left', 0), item.get('inset_bottom', 0), item.get('inset_right', 0)
-                inset_val = f"inset: (top: {it:.2f}pt, left: {il:.2f}pt, bottom: {ib:.2f}pt, right: {ir:.2f}pt)"
+                inset_val = f"(top: {it:.2f}pt, left: {il:.2f}pt, bottom: {ib:.2f}pt, right: {ir:.2f}pt)"
                 
                 # Usamos un pequeño margen vertical (3pt) para que los descendentes no se corten
                 # pero mantenemos el clip: true para evitar superposiciones desastrosas.
                 h_render = h + 3.0
-                parts.append(f'#place(dx: {x:.2f}pt, dy: {y:.2f}pt)[#rotate({rot:.2f}deg, origin: top + left)[#block(width: {w:.2f}pt, height: {h_render:.2f}pt, {inset_val}, fill: {fill}, stroke: {stroke_str}, clip: true)[{content}]]]')
+                label = self._esc_typst_string(item.get('label') or sid or "texto")
+                overflow_estimate = self._add_overflow_estimate(item, content)
+                parts.append(
+                    f'#place(dx: {x:.2f}pt, dy: {y:.2f}pt)'
+                    f'[#rotate({rot:.2f}deg, origin: top + left)'
+                    f'[#idml-text-frame({w:.2f}pt, {h_render:.2f}pt, {inset_val}, {fill}, {stroke_str}, "{label}", {overflow_estimate})[{content}]]]'
+                )
 
         return "\n".join(parts)
+
+    def _typst_helpers(self) -> str:
+        debug = "true" if self.show_overflows else "false"
+        return f"""
+#let idml-debug-overflow = {debug}
+#let idml-frame-stroke(base-stroke, overflow) = {{
+  if idml-debug-overflow and overflow {{ 0.9pt + red }}
+  else if base-stroke != none {{ base-stroke }}
+  else {{ 0.35pt + luma(72%) }}
+}}
+
+#let idml-text-frame(width, height, inset, fill, stroke, label, overflow-chars, body) = {{
+  context {{
+    let measured = measure(block(width: width, inset: inset)[#body])
+    let overflow = measured.height > height + 1pt
+    let shown-overflow = if overflow-chars > 0 {{ overflow-chars }} else {{ 1 }}
+    let frame-stroke = idml-frame-stroke(stroke, overflow)
+    block(width: width, height: height, inset: inset, fill: fill, stroke: frame-stroke, clip: true)[
+      #body
+      #if idml-debug-overflow and overflow [
+        #place(bottom + right)[
+          #box(fill: red, inset: 2pt)[#text(fill: white, size: 6pt, weight: "bold")[+#shown-overflow]]
+        ]
+      ]
+    ]
+  }}
+}}
+"""
+
+    def _add_overflow_estimate(self, item: dict, typst_content: str) -> int:
+        """Estimación ligera para el panel UI; el borde rojo del PDF usa measure() real de Typst."""
+        plain = re.sub(r'#\w+(?:\([^)]*\))?\[', '', typst_content)
+        plain = re.sub(r'[\]\[\n]+', ' ', plain).strip()
+        chars = len(plain)
+        if chars == 0:
+            return 0
+
+        width = max(float(item.get('w', 1)), 1.0)
+        height = max(float(item.get('h', 1)), 1.0)
+        columns = max(int(item.get('columns', 1)), 1)
+        capacity = int((width * height / 47.0) * max(columns, 1))
+        overflow_chars = max(chars - capacity, 0)
+        if overflow_chars > 0:
+            self.overflow_estimates.append({
+                "name": item.get('label') or item.get('story_id') or "texto",
+                "page": item.get('page', 1),
+                "overflow_chars": overflow_chars,
+            })
+        return overflow_chars
 
     def _extract_overrides(self, el: ET.Element) -> Dict[str, Any]:
         overrides = {}
@@ -695,6 +794,9 @@ class IDMLToTypstProConverter:
 
     def _esc(self, t: str) -> str:
         return t.replace("\\", "\\\\").replace("#", "\\#").replace("$", "\\$").replace("*", "\\*").replace("_", "\\_").replace("<", "\\<").replace(">", "\\>")
+
+    def _esc_typst_string(self, t: str) -> str:
+        return t.replace("\\", "\\\\").replace('"', '\\"').replace("#", "\\#").replace("$", "\\$")
 
 if __name__ == "__main__":
     import sys
