@@ -16,8 +16,6 @@ services:
       resources:
         limits:
           memory: 256M
-    networks:
-      - idml-network
 
   # Backend (Preview Service) con Scribus y Typst
   backend:
@@ -40,8 +38,6 @@ services:
     environment:
       - NODE_ENV=production
     restart: always
-    networks:
-      - idml-network
 
 volumes:
   preview-data:
@@ -51,6 +47,4 @@ volumes:
   preview-logs:
     driver: local
 
-networks:
-  idml-network:
-    driver: bridge
+# Networks eliminados para evitar conflictos con Traefik en Coolify
