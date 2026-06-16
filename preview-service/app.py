@@ -39,7 +39,12 @@ app = FastAPI(title="IDML PDF Prensa Service", version="0.9.0")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[
+        "http://localhost:5173",
+        "http://localhost:4173",
+        "https://redaccion.rreditores.com",
+        "https://newsroom.rreditores.com"
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -224,7 +229,14 @@ def render_idml_to_pdf(idml_path: Path, output_pdf: Path, show_overflows: bool =
     return overflows
 
 
-async def render_idml_to_typst_pdf(idml_path: Path, output_pdf: Path, images_folder_id: Optional[str] = None, auth_header: Optional[str] = None, provider: str = "google") -> None:
+async def render_idml_to_typst_pdf(
+    idml_path: Path,
+    output_pdf: Path,
+    images_folder_id: Optional[str] = None,
+    auth_header: Optional[str] = None,
+    provider: str = "google",
+    show_overflows: bool = True,
+) -> list:
     """
     Pipeline IDML → Typst → PDF (High Fidelity):
       1. Descarga imágenes si hay folder_id (ANTES para que el conversor las vea)
@@ -252,8 +264,9 @@ async def render_idml_to_typst_pdf(idml_path: Path, output_pdf: Path, images_fol
     # Paso 2: IDML → TYP
     logger.info(f"Paso 2: Convirtiendo IDML → Typst Pro: {idml_path.name}")
     try:
-        converter = IDMLToTypstProConverter(str(idml_path))
+        converter = IDMLToTypstProConverter(str(idml_path), show_overflows=show_overflows)
         converter.convert(str(typ_path))
+        overflow_estimates = converter.overflow_estimates
         logger.info(f"Archivo .typ generado: {typ_path}")
     except Exception as e:
         logger.error(f"Error convirtiendo IDML a Typst: {e}")
@@ -296,6 +309,8 @@ async def render_idml_to_typst_pdf(idml_path: Path, output_pdf: Path, images_fol
 
     if not output_pdf.exists():
         raise RuntimeError("Typst terminó pero no generó el PDF")
+
+    return overflow_estimates
 
 
 # ── Job Store (Async Rendering) ───────────────────────────────────────────────
@@ -523,7 +538,8 @@ async def preview_typst_pro(
     request: Request,
     file: UploadFile = File(...),
     images: Optional[List[UploadFile]] = File(None),
-    images_folder_id: Optional[str] = Form(None)
+    images_folder_id: Optional[str] = Form(None),
+    show_overflows: bool = Form(True),
 ):
     logger.info(f"Nueva petición de preview Typst Pro: {file.filename}")
     if not file.filename.lower().endswith(".idml"):
@@ -560,14 +576,26 @@ async def preview_typst_pro(
             logger.info("No se recibieron imágenes adjuntas en la petición Typst Pro")
         
         # Renderizado Pro (Solo usamos las imágenes ya guardadas en Links/)
-        await render_idml_to_typst_pdf(idml_path, pdf_path, None, None)
+        overflows = await render_idml_to_typst_pdf(
+            idml_path,
+            pdf_path,
+            None,
+            None,
+            show_overflows=show_overflows,
+        )
 
         background_tasks.add_task(cleanup_temp_dir, str(tmp_dir))
+
+        headers = {}
+        if overflows:
+            headers["X-Overflow-Frames"] = json.dumps(overflows, ensure_ascii=False)
+            headers["Access-Control-Expose-Headers"] = "X-Overflow-Frames"
 
         return FileResponse(
             path=pdf_path,
             filename=f"{idml_path.stem}_typst.pdf",
-            media_type="application/pdf"
+            media_type="application/pdf",
+            headers=headers,
         )
 
     except Exception as exc:
@@ -877,4 +905,3 @@ async def export_logs(start_date: Optional[str] = None, end_date: Optional[str] 
     except Exception as e:
         logger.error(f"Error exportando logs: {e}")
         raise HTTPException(status_code=500, detail=str(e))
-
