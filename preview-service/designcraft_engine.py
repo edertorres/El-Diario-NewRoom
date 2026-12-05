@@ -5,6 +5,7 @@ real de cada historia etiquetada (ScriptLabel) agregando texto de relleno hasta
 que desborda.
 """
 import glob
+import hashlib
 import json
 import logging
 import os
@@ -22,13 +23,40 @@ logger = logging.getLogger("preview-service")
 DC_BIN = os.environ.get("DC_BIN", "/opt/designcraft/usr/bin/designcraft-cli")
 DC_TIMEOUT = 60  # segundos por invocación
 RENDER_SCALE = 2
+WEBP_QUALITY = 75  # ~100-220 KB por página según la escala (el PNG a escala 2 pesa ~800 KB)
 PROBE_ATTEMPTS = 3
+PROBE_MAX_SIZE = 30000  # tope del relleno del primer sondeo
 
+# Relleno para medir la capacidad: prosa periodística en español (tildes, ñ, mayúsculas iniciales,
+# cifras, comillas y signos) para que la distribución de anchos de glifo y la longitud media de
+# palabra se parezcan a la del texto real; el latín de "lorem ipsum" no tiene tildes ni ñ ni
+# cifras y sesga la capacidad. Si el texto del marco está en mayúsculas, el relleno también.
 _FILLER = (
-    "Lorem ipsum dolor sit amet, consectetur adipiscing elit, así como la niñez, "
-    "el corazón y la canción de la montaña. Según los vecinos, también hubo más "
-    "información sobre la administración y la situación económica del país. "
+    "La Gobernación de Risaralda informó este lunes que, durante los próximos tres meses, "
+    "se invertirán cerca de 4.800 millones de pesos en la rehabilitación de las vías rurales "
+    "afectadas por las lluvias. «Es una deuda histórica con el campo», señaló el secretario "
+    "de Infraestructura, Carlos Alberto Giraldo, quien además anunció nuevas jornadas de "
+    "atención en Pereira, Dosquebradas y La Virginia. Según los líderes comunales, más de "
+    "2.500 familias de la zona cafetera siguen esperando respuestas por los daños en puentes, "
+    "acueductos y escuelas. En otro frente, la Policía Metropolitana reportó una reducción "
+    "del 18 % en los hurtos frente al año anterior, aunque los ciudadanos piden más "
+    "presencia en los barrios del sur. Entre tanto, el equipo local se prepara para el "
+    "partido del sábado, en el que buscará sumar su quinta victoria consecutiva ante un "
+    "rival que llega con la moral en alto. "
 )
+
+
+# Palabras por carácter del relleno (espacios incluidos): sirve para estimar la capacidad de palabras
+# cuando el texto del marco es el de la plantilla (en latín/lorem, de palabras más largas que las del español).
+_FILLER_WPC = len(_FILLER.split()) / len(_FILLER.strip())
+
+
+def _filler_for(base: str, size: int) -> str:
+    """Relleno de `size` caracteres con el mismo registro de mayúsculas que `base`."""
+    letters = [c for c in base if c.isalpha()]
+    upper = len(letters) >= 5 and sum(c.isupper() for c in letters) / len(letters) >= 0.7
+    src = _FILLER.upper() if upper else _FILLER
+    return (src * (size // len(src) + 1))[:size]
 
 
 class DesignCraftError(RuntimeError):
@@ -38,16 +66,25 @@ class DesignCraftError(RuntimeError):
 # --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
-def _run_cli(idml: Path, cmds: List[tuple], extra: Optional[List[str]] = None):
-    """Ejecuta `designcraft-cli run` y devuelve (resultados JSON por comando, warnings).
+class _Raw(list):
+    """Argumentos crudos del CLI (--page, --scale, --export...) intercalados entre comandos."""
 
-    `cmds` es una lista de (id, params dict). `extra` son argumentos tras los
-    comandos (--scale, --all-pages, --export...). Cada comando imprime una línea JSON.
+
+def _run_steps(idml: Path, steps: list):
+    """Ejecuta `designcraft-cli run` con comandos y argumentos crudos EN ORDEN y devuelve (resultados, warnings).
+
+    Cada paso es una tupla (id, params dict) -> `--cmd id=json`, o un `_Raw([...])` con argumentos tal cual.
+    El CLI procesa los argumentos en orden: un `--export` refleja el estado del documento en ese punto,
+    de modo que en una sola invocación se puede renderizar y luego medir capacidad (que altera el texto).
+    Cada comando imprime una línea JSON (algunos no imprimen nada).
     """
     args = [DC_BIN, "run", "--in", str(idml)]
-    for cid, params in cmds:
-        args += ["--cmd", f"{cid}={json.dumps(params, ensure_ascii=False)}"]
-    args += extra or []
+    for st in steps:
+        if isinstance(st, _Raw):
+            args += [str(a) for a in st]
+        else:
+            cid, params = st
+            args += ["--cmd", f"{cid}={json.dumps(params, ensure_ascii=False)}"]
     try:
         proc = subprocess.run(args, capture_output=True, text=True, timeout=DC_TIMEOUT)
     except subprocess.TimeoutExpired:
@@ -66,6 +103,18 @@ def _run_cli(idml: Path, cmds: List[tuple], extra: Optional[List[str]] = None):
                 pass
     warnings = [l[len("warning:"):].strip() for l in proc.stderr.splitlines() if l.startswith("warning:")]
     return results, warnings
+
+
+def _run_cli(idml: Path, cmds: List[tuple], extra: Optional[List[str]] = None):
+    """Ejecuta `designcraft-cli run` y devuelve (resultados JSON por comando, warnings).
+
+    `cmds` es una lista de (id, params dict). `extra` son argumentos tras los
+    comandos (--scale, --all-pages, --export...).
+    """
+    steps: list = list(cmds)
+    if extra:
+        steps.append(_Raw(extra))
+    return _run_steps(idml, steps)
 
 
 # --------------------------------------------------------------------------- #
@@ -176,6 +225,156 @@ def convert_designcraft_to_idml(src, dst) -> List[str]:
         raise DesignCraftError(f"No se pudieron conservar las etiquetas de script: {e}")
     if written < len(labels):
         warnings.append(f"Solo se conservaron {written} de {len(labels)} etiquetas de script")
+    return warnings
+
+
+# --------------------------------------------------------------------------- #
+# Conversión .idml -> .designcraft (conserva las etiquetas de script)
+# --------------------------------------------------------------------------- #
+_LABELABLE = {"TextFrame", "Rectangle", "Oval", "Polygon", "GraphicLine", "Group"}
+_GRAPHIC_TAGS = {"Image", "PDF", "EPS", "ImportedPage"}
+MATCH_TOLERANCE = 1.0  # pt: máxima diferencia de bounds para emparejar
+
+
+def _matrix(s: Optional[str]) -> List[float]:
+    return [float(x) for x in s.split()] if s else [1, 0, 0, 1, 0, 0]
+
+
+def _mul(a: List[float], b: List[float]) -> List[float]:
+    """Aplica a y luego b (IDML: x' = a*x + c*y + tx)."""
+    return [a[0] * b[0] + a[1] * b[2], a[0] * b[1] + a[1] * b[3],
+            a[2] * b[0] + a[3] * b[2], a[2] * b[1] + a[3] * b[3],
+            a[4] * b[0] + a[5] * b[2] + b[4], a[4] * b[1] + a[5] * b[3] + b[5]]
+
+
+def _own_label(el: ET.Element) -> Optional[str]:
+    props = el.find("Properties")
+    if props is None:
+        return None
+    for kv in props.iter("KeyValuePair"):
+        if kv.get("Key") == "Label" and (kv.get("Value") or "").strip():
+            return kv.get("Value").strip()
+    return None
+
+
+def _idml_labeled_items(idml: Path) -> List[dict]:
+    """Items etiquetados del IDML: {spread, label, id, bounds} con bounds relativos
+    a la esquina sup-izq de la primera página de su spread (como DesignCraft)."""
+    out: List[dict] = []
+    with zipfile.ZipFile(idml) as z:
+        dm = ET.fromstring(z.read("designmap.xml"))
+        srcs = [e.get("src") for e in dm if _local(e.tag) == "Spread"]
+        for si, src in enumerate(srcs):
+            sp = ET.fromstring(z.read(src)).find("Spread")
+            if sp is None:
+                continue
+            pages: List[tuple] = []
+            found: List[dict] = []
+
+            def walk(el, m):
+                for ch in el:
+                    tag = ch.tag
+                    if tag == "Page":
+                        t = _mul(_matrix(ch.get("ItemTransform")), m)
+                        y0, x0 = [float(v) for v in ch.get("GeometricBounds").split()][:2]
+                        pages.append((t[4] + x0, t[5] + y0))
+                    elif tag in _LABELABLE:
+                        t = _mul(_matrix(ch.get("ItemTransform")), m)
+                        pts = [[float(v) for v in p.get("Anchor").split()] for p in ch.iter("PathPointType")]
+                        label = _own_label(ch)
+                        if pts and label:
+                            xs = [t[0] * x + t[2] * y + t[4] for x, y in pts]
+                            ys = [t[1] * x + t[3] * y + t[5] for x, y in pts]
+                            graphic = tag in ("Rectangle", "Oval", "Polygon") and any(
+                                _local(d.tag) in _GRAPHIC_TAGS for d in ch.iter())
+                            found.append({"spread": si, "label": label, "id": ch.get("Self"), "graphic": graphic,
+                                          "bounds": [min(xs), min(ys), max(xs), max(ys)]})
+                        if tag == "Group":
+                            walk(ch, t)
+
+            walk(sp, _matrix(sp.get("ItemTransform")))
+            ox, oy = pages[0] if pages else (0.0, 0.0)
+            for f in found:
+                b = f["bounds"]
+                f["bounds"] = [b[0] - ox, b[1] - oy, b[2] - ox, b[3] - oy]
+            out.extend(found)
+    return out
+
+
+def _dc_items(doc: dict) -> List[dict]:
+    """Aplana document.inspect en [{spread, id, bounds}] con bounds en coordenadas de spread.
+
+    Los hijos de un grupo vienen en el espacio interno del grupo: se trasladan
+    con la diferencia entre los bounds del grupo y la unión de los de sus hijos.
+    """
+    out: List[dict] = []
+
+    def walk(items, si, dx, dy):
+        for it in items:
+            b = it["bounds"]
+            out.append({"spread": si, "id": it["id"], "bounds": [b[0] + dx, b[1] + dy, b[2] + dx, b[3] + dy]})
+            kids = it.get("children") or it.get("items") or []
+            if kids:
+                gx = min(k["bounds"][0] for k in kids)
+                gy = min(k["bounds"][1] for k in kids)
+                walk(kids, si, b[0] + dx - gx, b[1] + dy - gy)
+
+    for sp in doc.get("spreads", []):
+        walk(sp.get("items", []), sp["index"], 0.0, 0.0)
+    return out
+
+
+def _match_labels(idml_items: List[dict], dc_items: List[dict]) -> tuple:
+    """Empareja cada etiqueta con un único objeto DC (menor diferencia máxima de bounds).
+    Devuelve ({id dc: etiqueta}, [etiquetas sin emparejar])."""
+    pairs = []
+    for i, it in enumerate(idml_items):
+        for d in dc_items:
+            if d["spread"] != it["spread"]:
+                continue
+            diff = max(abs(p - q) for p, q in zip(it["bounds"], d["bounds"]))
+            if diff < MATCH_TOLERANCE:
+                pairs.append((diff, i, d["id"]))
+    pairs.sort()
+    used_items, used_dc, assigned = set(), set(), {}
+    for diff, i, did in pairs:
+        if i in used_items or did in used_dc:
+            continue
+        used_items.add(i)
+        used_dc.add(did)
+        assigned[did] = idml_items[i]["label"]
+    missing = [it["label"] for i, it in enumerate(idml_items) if i not in used_items]
+    return assigned, missing
+
+
+def convert_idml_to_designcraft(src, dst) -> List[str]:
+    """Convierte un IDML en .designcraft (dst) conservando las etiquetas de script,
+    que DesignCraft no importa: se reaplican emparejando por geometría."""
+    src, dst = Path(src), Path(dst)
+    if not zipfile.is_zipfile(src):
+        raise DesignCraftError("El archivo no es un IDML válido (no es un ZIP)")
+    try:
+        items = _idml_labeled_items(src)
+    except (KeyError, ET.ParseError, ValueError) as e:
+        raise DesignCraftError(f"IDML no válido: {e}")
+    res, warnings = _run_cli(src, [("document.inspect", {})])
+    if not res or not isinstance(res[0], dict):
+        raise DesignCraftError("DesignCraft no pudo abrir el IDML")
+    assigned, missing = _match_labels(items, _dc_items(res[0]))
+
+    by_label: Dict[str, List[int]] = {}
+    for did, label in assigned.items():
+        by_label.setdefault(label, []).append(did)
+    cmds = [("object.label", {"label": label, "ids": ids}) for label, ids in by_label.items()]
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.unlink(missing_ok=True)
+    cmds.append(("file.save", {"path": str(dst)}))
+    _, w2 = _run_cli(src, cmds)
+    warnings += w2
+    if not dst.exists():
+        raise DesignCraftError("DesignCraft no generó el .designcraft")
+    for label in missing:
+        warnings.append(f"No se pudo conservar la etiqueta de script '{label}' (no se encontró el objeto en DesignCraft)")
     return warnings
 
 
@@ -307,6 +506,20 @@ def _byte_cut(text: str, offset: Optional[int]) -> tuple:
         return text, ""
     raw = text.encode("utf-8")
     return raw[:offset].decode("utf-8", "ignore"), raw[offset:].decode("utf-8", "ignore")
+
+
+def _fit_capacity(text: str, overset: Optional[int]) -> dict:
+    """Capacidad de un marco a partir del texto que cabe (hasta `overset`, offset en BYTES UTF-8).
+
+    Criterio (el mismo que usa el frontend, utils/pageEditor.ts countText): caracteres = longitud
+    en caracteres Unicode del texto que cabe, sin espacios en los extremos; palabras = tramos
+    separados por espacios en blanco. OJO: `story.get` devuelve `length` en BYTES UTF-8 y
+    `oversetChars` en caracteres; restarlos mezcla unidades e infla la capacidad en el número
+    de letras con tilde/ñ del texto completo (con un relleno grande, decenas o cientos de
+    caracteres), por eso se cuenta sobre el texto recortado por bytes.
+    """
+    kept, _ = _byte_cut(text, overset)
+    return {"chars": len(kept.strip()), "words": _words(kept)}
 
 
 def _png_size(path: Path):
@@ -483,19 +696,139 @@ def _mark_script(frames: List[dict], stories: Dict[int, dict], got: Dict[int, di
 # --------------------------------------------------------------------------- #
 # Análisis
 # --------------------------------------------------------------------------- #
+def norm_label(label: Optional[str]) -> str:
+    """Misma normalización que normalizeTag del frontend: sin espacios y en mayúsculas."""
+    return re.sub(r"\s+", "", label or "").upper()
+
+
+def _text_commands(labels: Dict[str, str], mapping: Dict[str, int], got: Dict[int, dict],
+                   texts: Dict[str, str], warnings: List[str]) -> List[tuple]:
+    """Comandos story.replaceRange que sustituyen el texto de cada historia etiquetada por el recibido.
+
+    texts: {etiqueta: texto} (etiquetas normalizadas con norm_label). Offsets en bytes UTF-8.
+    Un "\n" es un párrafo nuevo en DesignCraft.
+    """
+    wanted = {norm_label(k): v for k, v in texts.items()}
+    cmds: List[tuple] = []
+    used = set()
+    for sid, lab in labels.items():
+        key = norm_label(lab)
+        d = mapping.get(sid)
+        if key not in wanted or d is None or d not in got:
+            continue
+        used.add(key)
+        end = len(got[d].get("text", "").encode("utf-8"))
+        text = (wanted[key] or "").replace("\r\n", "\n").replace("\r", "\n")
+        cmds.append(("story.replaceRange", {"story": d, "start": 0, "end": end, "text": text}))
+    for key in wanted.keys() - used:
+        warnings.append(f"Etiqueta {key} no encontrada: su texto no se aplicó")
+    return cmds
+
+
+def _image_frames(idml_path: Path, inspect: dict, sp_pages: List[dict]) -> List[dict]:
+    """Marcos de imagen etiquetados: [{label, frameId, page, bounds}] (bounds relativos a la página, en pt).
+    Se casan por geometría con los objetos de DesignCraft (los ids no coinciden con los del IDML)."""
+    try:
+        items = [it for it in _idml_labeled_items(idml_path) if it.get("graphic")]
+        if not items:
+            return []
+        dc_items = _dc_items(inspect)
+        assigned, _ = _match_labels(items, dc_items)
+    except Exception as e:  # accesorio: nunca debe tumbar el render
+        logger.warning("No se pudieron localizar los marcos de imagen: %s", e)
+        return []
+    dc_bounds = {d["id"]: d["bounds"] for d in dc_items}
+    out = []
+    for did, label in assigned.items():
+        pg, rel = _page_of(dc_bounds.get(did), sp_pages)
+        if pg is None or rel is None:
+            continue
+        out.append({"label": label, "frameId": did, "page": pg, "bounds": rel})
+    out.sort(key=lambda r: (r["page"], r["bounds"][1], r["bounds"][0]))
+    return out
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()
+
+
+def _probe_size(text: str, frame_ids: List[int], frame_items: Dict[int, dict]) -> int:
+    """Caracteres de relleno del primer sondeo: suficientes para desbordar el marco a la primera
+    (una pasada más cuesta una invocación entera del CLI). Se estima por el área de sus marcos
+    (~20 pt² por carácter es más denso que cualquier texto real) con tope, y nunca menos que 2x el texto."""
+    area = 0.0
+    for fid in frame_ids:
+        b = (frame_items.get(fid) or {}).get("bounds")
+        if b:
+            area += max(0.0, (b[2] - b[0]) * (b[3] - b[1]))
+    return max(800, 2 * len(text), min(PROBE_MAX_SIZE, int(area / 20)))
+
+
+def _probe_steps(pending: List[int], post_text: Dict[int, str], size: Dict[int, int]) -> List[tuple]:
+    """Comandos de sondeo: sustituye TODO el texto de cada historia por (texto actual + relleno) y lo lee."""
+    steps: List[tuple] = []
+    for d in pending:
+        base = post_text[d].rstrip("\r\n")
+        end = len(post_text[d].encode("utf-8"))
+        steps.append(("story.replaceRange", {"story": d, "start": 0, "end": end,
+                                             "text": base + " " + _filler_for(base, size[d])}))
+    for d in pending:
+        steps.append(("story.get", {"story": d}))
+    return steps
+
+
+def _is_story_get(r) -> bool:
+    return isinstance(r, dict) and "text" in r and "oversetChars" in r and "frames" in r
+
+
+def _convert_images(jobs: List[tuple]) -> None:
+    """Convierte PNG -> WebP (calidad 80) en paralelo y borra el PNG. jobs: [(src png, dst webp)]."""
+    from concurrent.futures import ThreadPoolExecutor
+    from PIL import Image
+
+    def one(job):
+        src, dst = job
+        with Image.open(src) as im:
+            im.convert("RGB").save(dst, "WEBP", quality=WEBP_QUALITY, method=2)
+        os.remove(src)
+
+    with ThreadPoolExecutor(max_workers=min(4, max(1, len(jobs)))) as ex:
+        list(ex.map(one, jobs))
+
+
 def analyze(idml_path, images: Iterable = (), mode: str = "page", fill_threshold: float = 0.9,
-            out_dir=None) -> dict:
+            out_dir=None, texts: Optional[Dict[str, str]] = None, pdf: bool = True, marks: bool = True,
+            pages: Optional[Iterable[int]] = None, scale: Optional[float] = None, fmt: str = "png",
+            state: Optional[dict] = None) -> dict:
     """Renderiza el IDML y mide capacidad por historia etiquetada.
 
     images: rutas de archivos de imagen (se copian a <out_dir>/Links y se reenlazan por nombre).
-    Devuelve {pages:[{index,width,height,pxWidth,pxHeight,png}], frames:[...], pdf, warnings}
+    texts: {etiqueta: texto} opcional; sustituye el texto de esas historias antes de renderizar y medir.
+    pdf: exporta el PDF limpio (y el marcado si marks) en este análisis; si no, se genera bajo demanda (export_pdf).
+    marks: dibuja la capa de marcas y exporta las páginas marcadas; si no, `png` queda vacío.
+    pages: índices (0-based) de las páginas a renderizar; None = todas. Las demás salen con rendered=False.
+    scale: escala del render (por defecto RENDER_SCALE); fmt: "png" o "webp".
+    state: dict mutable que el llamador conserva entre análisis del MISMO IDML: guarda el inspect, el texto
+      original de las historias, el casado de etiquetas y las capacidades medidas (por etiqueta + hash del
+      texto), de modo que un refresco solo vuelve a medir las historias cuyo texto cambió. Se devuelve
+      actualizado en result["_state"] (con los comandos y el script de marcas para generar el PDF bajo demanda).
+    Devuelve {pages:[{index,width,height,pxWidth,pxHeight,png,pngClean,rendered}], frames:[...], pdf, warnings}
     con nombres de archivo relativos a out_dir.
     """
     idml_path = Path(idml_path)
     out_dir = Path(out_dir) if out_dir else idml_path.parent
-    pages_dir = out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
-    for old in glob.glob(str(out_dir / "page-*.png")):
+    scale = RENDER_SCALE if scale is None else min(3.0, max(0.5, float(scale)))
+    fmt = fmt if fmt in ("png", "webp") else "png"
+    ext = fmt
+    if fmt == "webp":
+        try:
+            import PIL  # noqa: F401
+        except ImportError:
+            fmt = ext = "png"
+    state = state if state is not None else {}
+    cache: Dict[str, dict] = state.setdefault("cap", {})
+    for old in glob.glob(str(out_dir / "page-*.png")) + glob.glob(str(out_dir / "page-*.webp")):
         os.remove(old)
     warnings: List[str] = []
 
@@ -510,10 +843,12 @@ def analyze(idml_path, images: Iterable = (), mode: str = "page", fill_threshold
             shutil.copyfile(img, dest)
         saved[img.name.lower()] = dest
 
-    # 1) Inspección + links
-    res, _ = _run_cli(idml_path, [("document.inspect", {}), ("links.list", {})])
-    inspect = res[0]
-    links = res[1] if len(res) > 1 and isinstance(res[1], list) else []
+    # 1) Inspección + links (el documento original no cambia entre refrescos: se reutiliza)
+    if "inspect" not in state:
+        res, _ = _run_cli(idml_path, [("document.inspect", {}), ("links.list", {})])
+        state["inspect"] = res[0]
+        state["links"] = res[1] if len(res) > 1 and isinstance(res[1], list) else []
+    inspect, links = state["inspect"], state["links"]
     # el índice de pantalla es la posición plana (los spreads pueden tener varias páginas)
     sp_pages = []
     for sp in inspect.get("spreads", []):
@@ -524,15 +859,33 @@ def analyze(idml_path, images: Iterable = (), mode: str = "page", fill_threshold
         _collect_text_frames(sp.get("items", []), frame_items)
     stories = {s["id"]: s for s in inspect.get("stories", [])}
 
-    order, labels, idml_texts = _idml_story_info(idml_path)
+    n_pages = len(sp_pages)
+    if pages is None:
+        want_pages = None
+    else:
+        want_pages = sorted({int(i) for i in pages})
+        if not want_pages or want_pages[0] < 0 or want_pages[-1] >= max(n_pages, 1):
+            raise DesignCraftError("Página fuera de rango")
 
-    # 2) Etiquetas -> historias DesignCraft (los ids no coinciden con los del IDML)
-    # Se obtiene el texto de todas las historias para validar el casado.
+    if "idml_info" not in state:
+        state["idml_info"] = _idml_story_info(idml_path)
+    order, labels, idml_texts = state["idml_info"]
+
+    # 2) Etiquetas -> historias DesignCraft (los ids no coinciden con los del IDML) y texto original
     dc_ids = list(stories)
     getcmds = [("story.get", {"story": i}) for i in dc_ids]
+    if "got0" not in state:
+        res0, _ = _run_cli(idml_path, getcmds)
+        got0 = {i: res0[k] for k, i in enumerate(dc_ids) if k < len(res0)}
+        mw: List[str] = []
+        state["mapping"] = _map_stories(dc_ids, {i: g.get("text", "") for i, g in got0.items()}, order, idml_texts, mw)
+        state["map_warnings"] = mw
+        state["got0"] = got0
+    got0, mapping = state["got0"], state["mapping"]
+    warnings += state.get("map_warnings", [])
 
-    # 3) Pasada de render: relink + story.get + PNGs + PDF
-    cmds = []
+    # 3) Relink de fotos + textos del usuario
+    relink_cmds: List[tuple] = []
     fit_ids: List[int] = []  # marcos gráficos con imagen reenlazada
     for l in links:
         if "asset" in l and l.get("status") in ("missing", "modified") and l.get("name", "").lower() in saved:
@@ -541,16 +894,64 @@ def analyze(idml_path, images: Iterable = (), mode: str = "page", fill_threshold
             if uses:
                 # links.relink conserva el tamaño del gráfico viejo (se deforma con otra proporción);
                 # file.place en el marco lee las dimensiones reales de la imagen nueva.
-                cmds += [("file.place", {"path": path, "frame": fid}) for fid in uses]
+                relink_cmds += [("file.place", {"path": path, "frame": fid}) for fid in uses]
                 fit_ids += uses
             else:
-                cmds.append(("links.relink", {"asset": l["asset"], "path": path}))
+                relink_cmds.append(("links.relink", {"asset": l["asset"], "path": path}))
     if fit_ids:
         # Nunca deformar la foto: rellenar proporcionalmente, centrada (como en prensa).
-        cmds.append(("object.fittingOptions", {"ids": fit_ids, "autoFit": True,
-                     "fitting": "fillProportionally", "align": 4}))
-        cmds.append(("object.fit", {"mode": "fillProportionally", "ids": fit_ids}))
-    relink_cmds = list(cmds)
+        relink_cmds.append(("object.fittingOptions", {"ids": fit_ids, "autoFit": True,
+                           "fitting": "fillProportionally", "align": 4}))
+        relink_cmds.append(("object.fit", {"mode": "fillProportionally", "ids": fit_ids}))
+    text_cmds: List[tuple] = _text_commands(labels, mapping, got0, texts, warnings) if texts else []
+    prep_cmds = relink_cmds + text_cmds
+    # texto de cada historia tras aplicar los del usuario (se predice: story.replaceRange lo guarda tal cual)
+    post_text = {d: g.get("text", "") for d, g in got0.items()}
+    for _, p in text_cmds:
+        post_text[p["story"]] = p["text"]
+
+    targets = []  # (label, idml_sid, dc_id)
+    for sid, lab in labels.items():
+        if sid in mapping and mapping[sid] in got0:
+            targets.append((lab, sid, mapping[sid]))
+        else:
+            warnings.append(f"Historia etiquetada {lab} ({sid}) no encontrada en DesignCraft")
+
+    # 4) Capacidad: se sustituye TODO el texto del marco por (texto actual + relleno) en una sola
+    # operación, que es como se aplica el texto del usuario (comando story.replaceRange 0..fin);
+    # así el relleno hereda el mismo estilo que el texto real (añadirlo al final heredaba el de la
+    # última tirada: una leyenda con "z" y "Foto:" en otro estilo salía con el doble de capacidad).
+    # La cifra es la medida con el texto ACTUAL (sus saltos de párrafo y su registro de mayúsculas
+    # cuentan), por eso cambia al editarlo; ver _fit_capacity para el criterio de conteo.
+    # Solo se mide lo que no está en caché (etiqueta + hash del texto): un refresco tras editar un
+    # marco mide únicamente ese marco.
+    cap: Dict[int, dict] = {}
+    wanted_keys = {norm_label(k) for k in (texts or {})}
+    user_stories = {d for lab, _, d in targets if norm_label(lab) in wanted_keys}
+    # La clave ignora los saltos finales (el sondeo los descarta: `base` va sin ellos): el texto original de
+    # DesignCraft termina en "\n" y el del usuario no, pero miden igual
+    ckey = {d: f"{norm_label(lab)}:{_sha(post_text[d].rstrip(chr(13) + chr(10)))}" for lab, _, d in targets}
+
+    def store_cap(d: int, raw: dict) -> None:
+        cache[ckey[d]] = raw
+        cap[d] = dict(raw)
+        if d not in user_stories:
+            # Texto de la plantilla (placeholder): su longitud de palabra no es la del español;
+            # la capacidad de palabras sale de los caracteres con la razón del relleno español.
+            cap[d]["words"] = max(1, round(raw["chars"] * _FILLER_WPC))
+
+    pending: List[int] = []
+    for _, _, d in targets:
+        raw = cache.get(ckey[d])
+        if raw is not None:
+            store_cap(d, raw)
+        else:
+            pending.append(d)
+    size = {d: _probe_size(post_text[d], stories[d]["frames"], frame_items) for d in pending}
+    logger.debug("analyze: %d historias, %d a medir (caché %d), páginas=%s, marks=%s, pdf=%s, fmt=%s", len(targets), len(pending), len(cache), want_pages, marks, pdf, fmt)
+
+    # 5) Pasada principal en UNA invocación: relink + textos, export de las páginas pedidas (limpias),
+    # lectura de las historias y primer sondeo de capacidad (que ya no afecta al render exportado).
     pdf_path = out_dir / "document.pdf"
     pdf_clean = out_dir / "document-clean.pdf"
     clean_dir = out_dir / "_clean"
@@ -558,63 +959,79 @@ def analyze(idml_path, images: Iterable = (), mode: str = "page", fill_threshold
     clean_dir.mkdir()
     for old in (pdf_path, pdf_clean):
         old.unlink(missing_ok=True)
-    cmds += getcmds
-    res, rw = _run_cli(idml_path, cmds, [
-        "--scale", str(RENDER_SCALE), "--all-pages", str(clean_dir), "--export", str(pdf_clean),
-    ])
+
+    def export_pages(dest: Path, tag: str = "") -> list:
+        steps: list = [_Raw(["--scale", scale])]
+        if want_pages is None:
+            steps.append(_Raw(["--all-pages", dest]))
+        else:
+            steps += [_Raw(["--page", i, "--export", dest / f"page-{i + 1:03d}.png"]) for i in want_pages]
+        return steps
+
+    def main_pass(probe: List[int]):
+        steps: list = list(prep_cmds)
+        if pdf:
+            steps.append(_Raw(["--export", pdf_clean]))
+        steps += export_pages(clean_dir)
+        steps += getcmds
+        if probe:
+            steps += _probe_steps(probe, post_text, size)
+        return _run_steps(idml_path, steps)
+
+    probed_inline = list(pending)
+    try:
+        res, rw = main_pass(probed_inline)
+    except DesignCraftError:
+        if not probed_inline:
+            raise
+        # El sondeo en línea falló (p. ej. el texto no se guardó tal cual): se repite sin sondeo
+        probed_inline = []
+        shutil.rmtree(clean_dir, ignore_errors=True)
+        clean_dir.mkdir()
+        res, rw = main_pass([])
     warnings += rw
-    # story.get son los últimos comandos; algunos comandos de ajuste no imprimen salida
-    base = max(0, len(res) - len(dc_ids))
-    got = {i: res[base + k] for k, i in enumerate(dc_ids) if base + k < len(res)}
-    dc_texts = {i: g.get("text", "") for i, g in got.items()}
-
-    mapping = _map_stories(dc_ids, dc_texts, order, idml_texts, warnings)
-    targets = []  # (label, idml_sid, dc_id)
-    for sid, lab in labels.items():
-        if sid in mapping and mapping[sid] in got:
-            targets.append((lab, sid, mapping[sid]))
-        else:
-            warnings.append(f"Historia etiquetada {lab} ({sid}) no encontrada en DesignCraft")
-
-    # 4) Capacidad
-    cap: Dict[int, dict] = {}
-    pending = []
-    for lab, sid, d in targets:
-        g = got[d]
-        if g.get("oversetChars"):  # ya desborda: la capacidad sale directa
-            kept, _ = _byte_cut(g["text"], g.get("overset"))
-            cap[d] = {"chars": g["length"] - g["oversetChars"], "words": _words(kept)}
-        else:
-            pending.append(d)
-    size = {d: max(800, 2 * got[d]["length"]) for d in pending}
-    for _ in range(PROBE_ATTEMPTS):
+    gets = [r for r in res if _is_story_get(r)]
+    got = {i: gets[k] for k, i in enumerate(dc_ids) if k < len(gets)}
+    probe_gets = gets[len(dc_ids):]
+    for d in probed_inline:  # el texto real puede diferir del predicho: se mide con el real
+        if d in got and got[d].get("text", "") != post_text[d]:
+            post_text[d] = got[d].get("text", "")
+            ckey[d] = f"{ckey[d].split(':')[0]}:{_sha(post_text[d].rstrip(chr(13) + chr(10)))}"
+            size[d] = _probe_size(post_text[d], stories[d]["frames"], frame_items)
+            probe_gets = []  # alinea mal: se ignoran todos los sondeos en línea
+    todo: List[int] = []
+    if probed_inline and len(probe_gets) == len(probed_inline):
+        for k, d in enumerate(probed_inline):
+            g = probe_gets[k]
+            if g.get("oversetChars") is None or g.get("overset") is None:
+                size[d] *= 2
+                todo.append(d)
+            else:
+                store_cap(d, _fit_capacity(g["text"], g["overset"]))
+        attempts_left = PROBE_ATTEMPTS - 1
+    else:
+        todo = list(pending)
+        attempts_left = PROBE_ATTEMPTS
+    # Sondeos de reintento (el relleno no desbordó) en invocaciones aparte
+    pending = todo
+    for _ in range(attempts_left):
         if not pending:
             break
-        cmds, offs = [], {}
-        for d in pending:
-            txt = got[d]["text"]
-            base = txt.rstrip("\r\n")
-            off = len(base.encode("utf-8"))
-            offs[d] = base
-            filler = (_FILLER * (size[d] // len(_FILLER) + 1))[:size[d]]
-            cmds.append(("story.replaceRange", {"story": d, "start": off, "end": off, "text": " " + filler}))
-        for d in pending:
-            cmds.append(("story.get", {"story": d}))
-        res, _ = _run_cli(idml_path, cmds)
+        res, _ = _run_cli(idml_path, text_cmds + _probe_steps(pending, post_text, size))
+        pgets = [r for r in res if _is_story_get(r)][-len(pending):]
         nxt = []
         for k, d in enumerate(pending):
-            g = res[len(pending) + k]
+            g = pgets[k] if k < len(pgets) else {}
             if g.get("oversetChars") is None or g.get("overset") is None:
                 size[d] *= 2
                 nxt.append(d)
                 continue
-            kept, _ = _byte_cut(g["text"], g["overset"])
-            cap[d] = {"chars": g["length"] - g["oversetChars"], "words": _words(kept)}
+            store_cap(d, _fit_capacity(g["text"], g["overset"]))
         pending = nxt
     for d in pending:
         warnings.append(f"No se pudo medir la capacidad de la historia {d} (el relleno no desbordó)")
 
-    # 5) Frames
+    # 6) Frames
     frames = []
     for lab, sid, d in targets:
         g = got[d]
@@ -662,43 +1079,91 @@ def analyze(idml_path, images: Iterable = (), mode: str = "page", fill_threshold
             "status": status,
         })
 
-    # 6) Versión marcada: marcas dibujadas dentro de la página y export de PNG/PDF
+    # 7) Versión marcada: marcas dibujadas dentro de la página (solo si se pidió) y script para el PDF
+    # marcado bajo demanda
+    script = None
     try:
         script = _mark_script(frames, stories, got, frame_items, sp_pages)
-        _, mw = _run_cli(idml_path, relink_cmds + [("script.run", {"text": script})], [
-            "--scale", str(RENDER_SCALE), "--all-pages", str(pages_dir), "--export", str(pdf_path),
-        ])
-        warnings += mw
-    except DesignCraftError as e:
-        logger.warning("No se pudieron dibujar las marcas: %s", e)
-        warnings.append(f"No se pudieron dibujar las marcas en el preview: {e}")
+    except Exception as e:  # noqa: BLE001 - accesorio: nunca debe tumbar el análisis
+        logger.warning("No se pudo preparar el script de marcas: %s", e)
+        warnings.append(f"No se pudieron preparar las marcas del preview: {e}")
+    state["prep_cmds"] = prep_cmds
+    state["mark_script"] = script
+    marked_ok = False
+    if marks and script is not None:
+        try:
+            steps = list(prep_cmds) + [("script.run", {"text": script})]
+            if pdf:
+                steps.append(_Raw(["--export", pdf_path]))
+            steps += export_pages(out_dir)
+            _, mw2 = _run_steps(idml_path, steps)
+            warnings += mw2
+            marked_ok = True
+        except DesignCraftError as e:
+            logger.warning("No se pudieron dibujar las marcas: %s", e)
+            warnings.append(f"No se pudieron dibujar las marcas en el preview: {e}")
+    if marks and not marked_ok:
         for png in glob.glob(str(clean_dir / "page-*.png")):
-            shutil.copyfile(png, pages_dir / Path(png).name)
+            shutil.copyfile(png, out_dir / Path(png).name)
         if pdf_clean.exists():
             shutil.copyfile(pdf_clean, pdf_path)
     for png in glob.glob(str(clean_dir / "page-*.png")):
-        os.replace(png, pages_dir / (Path(png).stem + "-clean.png"))
+        os.replace(png, out_dir / (Path(png).stem + "-clean.png"))
     shutil.rmtree(clean_dir, ignore_errors=True)
 
-    # 7) Páginas
+    # 8) Páginas (WebP si se pidió: más ligero para la red)
+    rendered: Dict[int, tuple] = {}
+    for png in sorted(glob.glob(str(out_dir / "page-[0-9][0-9][0-9]*.png"))):
+        m = re.match(r"page-(\d+)", Path(png).name)
+        i = int(m.group(1)) - 1
+        if i not in rendered:
+            rendered[i] = _png_size(Path(png))
+    if fmt == "webp":
+        jobs = [(p, p[:-4] + ".webp") for p in glob.glob(str(out_dir / "page-[0-9][0-9][0-9]*.png"))]
+        _convert_images(jobs)
     out_pages = []
-    pngs = sorted(glob.glob(str(pages_dir / "page-[0-9][0-9][0-9]*.png")))
-    pngs = [p for p in pngs if not p.endswith("-clean.png")]
-    for i, png in enumerate(pngs):
-        pw, ph = (sp_pages[i]["bounds"][2] - sp_pages[i]["bounds"][0],
-                  sp_pages[i]["bounds"][3] - sp_pages[i]["bounds"][1]) if i < len(sp_pages) else (0, 0)
-        px, py = _png_size(Path(png))
+    for i, sp in enumerate(sp_pages):
+        pw, ph = sp["bounds"][2] - sp["bounds"][0], sp["bounds"][3] - sp["bounds"][1]
+        name = f"page-{i + 1:03d}"
+        if i in rendered:
+            px, py = rendered[i]
+            png = f"{name}.{ext}" if marks else ""
+            clean = f"{name}-clean.{ext}"
+        else:
+            px, py, png, clean = round(pw * scale), round(ph * scale), "", ""
         out_pages.append({
             "index": i, "width": round(pw, 2), "height": round(ph, 2),
-            "pxWidth": px, "pxHeight": py, "png": Path(png).name,
-            "pngClean": Path(png).stem + "-clean.png",
+            "pxWidth": px, "pxHeight": py, "png": png, "pngClean": clean,
+            "rendered": i in rendered, "scale": scale,
         })
-    if not out_pages:
+    if not rendered:
         raise DesignCraftError("DesignCraft no generó páginas")
     return {
         "pages": out_pages,
         "frames": frames,
+        "images": _image_frames(idml_path, inspect, sp_pages),
         "pdf": "document.pdf" if pdf_path.exists() else None,
         "pdfClean": "document-clean.pdf" if pdf_clean.exists() else None,
         "warnings": warnings,
+        "_state": state,
     }
+
+
+def export_pdf(idml_path, state: dict, out_dir, clean: bool) -> str:
+    """Genera bajo demanda el PDF de un análisis previo (state["prep_cmds"] = relink + textos).
+
+    clean=False dibuja antes las marcas (state["mark_script"]). Devuelve el nombre de archivo en out_dir.
+    """
+    idml_path, out_dir = Path(idml_path), Path(out_dir)
+    prep = list(state.get("prep_cmds") or [])
+    name = "document-clean.pdf" if clean else "document.pdf"
+    path = out_dir / name
+    script = state.get("mark_script")
+    if not clean and script:
+        try:
+            _run_cli(idml_path, prep + [("script.run", {"text": script})], ["--export", str(path)])
+            return name
+        except DesignCraftError as e:
+            logger.warning("No se pudieron dibujar las marcas del PDF: %s", e)
+    _run_cli(idml_path, prep, ["--export", str(path)])
+    return name

@@ -37,8 +37,10 @@ def test_template_capacity_and_underfill(tmp_path):
     f = _frame(r, "TEXTO2")
     assert f["frameIds"] == [52] and f["storyId"] == 7
     assert f["chars"] == 1125
-    assert f["capacityChars"] == pytest.approx(1293, rel=0.05)
-    assert f["status"] == "underfill"
+    # capacidad real medida con texto español (ver test_capacity_matches_real_spanish_text): ~1210
+    assert f["capacityChars"] == pytest.approx(1200, rel=0.05)
+    assert f["status"] == "ok"
+    assert _frame(r, "TENGALO")["status"] == "underfill"
     assert f["oversetChars"] == 0
     assert f["page"] == 0
     x0, y0, x1, y1 = f["bounds"]

@@ -151,3 +151,45 @@ export const smartTrim = async (
 
   return text;
 };
+
+// --- Utilidades para el editor de página: errores visibles (no devuelven el texto original en silencio) ---
+
+const deepseekKey = (): string | undefined => process.env.DEEPSEEK_API_KEY || import.meta.env.VITE_DEEPSEEK_API_KEY || undefined;
+const geminiKey = (): string | undefined => process.env.API_KEY || process.env.GEMINI_API_KEY || undefined;
+
+/** True si hay alguna clave de IA configurada (DeepSeek o Gemini). */
+export const hasAiKey = (): boolean => !!(deepseekKey() || geminiKey());
+
+/**
+ * Genera texto con la IA configurada (DeepSeek primero y Gemini como alternativa). A diferencia de
+ * rewriteContent, lanza un Error con el motivo si no hay clave o fallan los proveedores.
+ */
+const errText = (e: unknown): string => {
+  const m = (e as any)?.message ?? String(e);
+  try { return JSON.parse(m)?.error?.message || m; } catch { return m; }
+};
+
+export const generateText = async (prompt: string): Promise<string> => {
+  if (!hasAiKey()) {
+    throw new Error('No hay clave de IA configurada (VITE_DEEPSEEK_API_KEY o GEMINI_API_KEY en .env).');
+  }
+  const errors: string[] = [];
+  if (deepseekKey()) {
+    try {
+      const out = await callDeepSeek(prompt);
+      if (out) return out;
+      errors.push('DeepSeek: respuesta vacía');
+    } catch (e) { errors.push(`DeepSeek: ${errText(e)}`); }
+  }
+  const key = geminiKey();
+  if (key) {
+    try {
+      const ai = new GoogleGenAI({ apiKey: key });
+      const response = await ai.models.generateContent({ model: 'gemini-3-flash-preview', contents: prompt });
+      const out = response.text?.trim();
+      if (out) return out;
+      errors.push('Gemini: respuesta vacía');
+    } catch (e) { errors.push(`Gemini: ${errText(e)}`); }
+  }
+  throw new Error(`No se pudo obtener respuesta de la IA: ${errors.join(' · ') || 'error desconocido'}`);
+};

@@ -167,15 +167,77 @@ def _safe_filename(name: str) -> str:
     return base if base not in ("", ".", "..") else "file"
 
 
+# Claves del estado del motor que dependen solo del IDML original (no de textos ni de fotos)
+_STATE_KEYS = ("inspect", "links", "idml_info", "got0", "mapping", "map_warnings")
+
+
+class RenderOpts(BaseModel):
+    """Opciones de render comunes a /analyze y /preview-texts (por defecto: todo, como antes)."""
+    pdf: bool = True
+    marks: bool = True
+    pages: Optional[List[int]] = None
+    scale: Optional[float] = None
+    fmt: str = "png"
+
+
+def _parse_render_opts(pdf: bool, marks: bool, pages: Optional[str], scale: Optional[float], fmt: str) -> RenderOpts:
+    if fmt not in ("png", "webp"):
+        raise HTTPException(status_code=422, detail="format debe ser 'png' o 'webp'")
+    plist: Optional[List[int]] = None
+    if pages is not None and pages.strip():
+        try:
+            plist = [int(x) for x in pages.split(",") if x.strip() != ""]
+        except ValueError:
+            raise HTTPException(status_code=422, detail="pages debe ser una lista de enteros separados por comas")
+        if not plist or any(i < 0 for i in plist):
+            raise HTTPException(status_code=422, detail="pages debe contener índices de página >= 0")
+    if scale is not None and not 0.5 <= scale <= 3:
+        raise HTTPException(status_code=422, detail="scale debe estar entre 0.5 y 3")
+    return RenderOpts(pdf=pdf, marks=marks, pages=plist, scale=scale, fmt=fmt)
+
+
+_PAGE_FILE = re.compile(r"page-(\d+)(-clean)?\.(png|webp)")
+
+
+def _inherit_pages(base_dir: Path, tmp_dir: Path, pages: List[dict]) -> None:
+    """Las páginas que este análisis no renderizó heredan (enlace duro) la última imagen del job base, para que el
+    cliente pueda seguir mostrándola (desactualizada) sin depender de que el job anterior no expire."""
+    wanted = {f"{p['index'] + 1:03d}": p for p in pages if not p.get("rendered", True)}
+    if not wanted:
+        return
+    for f in base_dir.iterdir():
+        m = _PAGE_FILE.fullmatch(f.name)
+        p = wanted.get(m.group(1)) if m else None
+        if not p or (tmp_dir / f.name).exists():
+            continue
+        _link_or_copy(f, tmp_dir / f.name)
+        p["pngClean" if m.group(2) else "png"] = f.name
+
+
 def _run_analyze(job_id: str, tmp_dir: Path, idml_path: Path, image_paths: List[Path],
-                 mode: str, fill_threshold: float) -> dict:
-    result = designcraft_engine.analyze(idml_path, image_paths, mode, fill_threshold, out_dir=tmp_dir)
+                 mode: str, fill_threshold: float, texts: Optional[dict] = None,
+                 opts: Optional[RenderOpts] = None, state: Optional[dict] = None,
+                 inherit_from: Optional[Path] = None) -> dict:
+    opts = opts or RenderOpts()
+    result = designcraft_engine.analyze(
+        idml_path, image_paths, mode, fill_threshold, out_dir=tmp_dir, texts=texts,
+        pdf=opts.pdf, marks=opts.marks, pages=opts.pages, scale=opts.scale, fmt=opts.fmt,
+        state=state if state is not None else {},
+    )
+    with _jobs_lock:
+        if job_id in _jobs:
+            _jobs[job_id]["state"] = result.pop("_state")  # base de los refrescos y del PDF bajo demanda
+    result.pop("_state", None)
+    if inherit_from is not None:
+        _inherit_pages(inherit_from, tmp_dir, result["pages"])
     base = f"assets/{job_id}"
     return {
         "jobId": job_id,
-        "pages": [{**p, "png": f"{base}/{p['png']}", "pngClean": f"{base}/{p['pngClean']}"}
+        "pages": [{**p, "png": f"{base}/{p['png']}" if p["png"] else "",
+                   "pngClean": f"{base}/{p['pngClean']}" if p["pngClean"] else ""}
                   for p in result["pages"]],
         "frames": result["frames"],
+        "images": result.get("images", []),
         "pdf": f"{base}/{result['pdf']}" if result["pdf"] else None,
         "pdfClean": f"{base}/{result['pdfClean']}" if result["pdfClean"] else None,
         "warnings": result["warnings"],
@@ -188,15 +250,24 @@ async def analyze_idml(
     images: List[UploadFile] = File(default=[]),
     mode: str = Form("page"),
     fill_threshold: float = Form(0.9),
+    pdf: bool = Form(True),
+    marks: bool = Form(True),
+    pages: Optional[str] = Form(None),
+    scale: Optional[float] = Form(None),
+    format: str = Form("png"),
 ):
     """Renderiza el IDML con DesignCraft y devuelve PNG por página, PDF y la capacidad por frame.
 
     Las URLs devueltas son relativas al servicio (p. ej. `assets/<jobId>/page-001.png`).
+    Opcionales (por defecto, todo como antes): `pdf=false` no exporta el PDF (se pide luego a /pdf),
+    `marks=false` no dibuja la capa de marcas (solo `pngClean`), `pages=0,2` renderiza solo esas páginas
+    (0-based; las demás vienen con rendered=false), `scale` (0.5-3) y `format=webp` (más ligero).
     """
     if mode not in ("page", "template"):
         raise HTTPException(status_code=422, detail="mode debe ser 'page' o 'template'")
     if not 0 < fill_threshold <= 1:
         raise HTTPException(status_code=422, detail="fill_threshold debe estar en (0, 1]")
+    opts = _parse_render_opts(pdf, marks, pages, scale, format)
 
     job_id = uuid.uuid4().hex
     tmp_dir = Path(tempfile.mkdtemp(prefix="dc-", dir=TEMP_BASE))
@@ -214,7 +285,7 @@ async def analyze_idml(
             _jobs[job_id] = {"tmp_dir": str(tmp_dir), "created_at": time.time()}
         async with _analyze_sem:
             return await asyncio.to_thread(
-                _run_analyze, job_id, tmp_dir, idml_path, image_paths, mode, fill_threshold
+                _run_analyze, job_id, tmp_dir, idml_path, image_paths, mode, fill_threshold, None, opts
             )
     except designcraft_engine.DesignCraftError as exc:
         logger.error("DesignCraft falló: %s", exc)
@@ -223,6 +294,100 @@ async def analyze_idml(
     except Exception as exc:
         logger.exception("Error en /analyze")
         _drop_job(job_id, tmp_dir)
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/preview-texts")
+async def preview_texts(
+    texts: str = Form(...),
+    job_id: Optional[str] = Form(None),
+    file: Optional[UploadFile] = File(None),
+    images: List[UploadFile] = File(default=[]),
+    mode: str = Form("page"),
+    fill_threshold: float = Form(0.9),
+    pdf: bool = Form(True),
+    marks: bool = Form(True),
+    pages: Optional[str] = Form(None),
+    scale: Optional[float] = Form(None),
+    format: str = Form("png"),
+):
+    """Re-analiza un IDML aplicando los textos {etiqueta: texto} (JSON en `texts`).
+
+    Acepta las mismas opciones de render que /analyze (pdf, marks, pages, scale, format). Reutiliza el
+    estado del análisis base (inspección, texto original y capacidades ya medidas): solo se vuelve a
+    medir la capacidad de las historias cuyo texto cambió, y con `pdf=false&marks=false&pages=N` basta
+    una invocación del CLI.
+
+    Reutiliza el IDML y las imágenes de un análisis previo (`job_id`, sin volver a subirlos);
+    si ese job expiró o no se envía, hay que enviar `file` (e `images`). Crea un job nuevo,
+    de modo que los PNG que el cliente aún muestra no se pisan. Devuelve lo mismo que /analyze.
+    """
+    if mode not in ("page", "template"):
+        raise HTTPException(status_code=422, detail="mode debe ser 'page' o 'template'")
+    if not 0 < fill_threshold <= 1:
+        raise HTTPException(status_code=422, detail="fill_threshold debe estar en (0, 1]")
+    try:
+        parsed = json.loads(texts)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="texts debe ser un JSON {etiqueta: texto}")
+    if not isinstance(parsed, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in parsed.items()):
+        raise HTTPException(status_code=422, detail="texts debe ser un JSON {etiqueta: texto}")
+    opts = _parse_render_opts(pdf, marks, pages, scale, format)
+
+    base_dir: Optional[Path] = None
+    base_state: dict = {}
+    if job_id:
+        if not re.fullmatch(r"[0-9a-f]{32}", job_id):
+            raise HTTPException(status_code=422, detail="job_id no válido")
+        with _jobs_lock:
+            base = _jobs.get(job_id)
+            if base:
+                base["created_at"] = time.time()  # el job base sigue en uso: no expira
+                base_dir = Path(base["tmp_dir"])
+                base_state = base.get("state") or {}
+        if base_dir and not (base_dir / "input.idml").is_file():
+            base_dir = None
+    if base_dir is None and file is None:
+        raise HTTPException(status_code=410, detail="El análisis previo expiró: envía el IDML de nuevo")
+
+    new_id = uuid.uuid4().hex
+    tmp_dir = Path(tempfile.mkdtemp(prefix="dc-", dir=TEMP_BASE))
+    try:
+        idml_path = tmp_dir / "input.idml"
+        links_dir = tmp_dir / "Links"
+        image_paths: List[Path] = []
+        if base_dir is not None:
+            _link_or_copy(base_dir / "input.idml", idml_path)  # nunca se modifican: enlace duro, no copia
+            if (base_dir / "Links").is_dir():
+                shutil.copytree(base_dir / "Links", links_dir, copy_function=_link_or_copy)
+        else:
+            idml_path.write_bytes(await file.read())
+            links_dir.mkdir()
+        for img in images:
+            dest = links_dir / _safe_filename(img.filename)
+            dest.unlink(missing_ok=True)  # puede ser un enlace duro al archivo del job base
+            dest.write_bytes(await img.read())
+        # Estado heredado del análisis base: si llegan fotos nuevas, los enlaces del documento pueden cambiar
+        state = {k: base_state[k] for k in _STATE_KEYS if k in base_state}
+        if images:
+            state.pop("inspect", None)
+            state.pop("links", None)
+        state["cap"] = dict(base_state.get("cap", {}))
+        if links_dir.is_dir():
+            image_paths = sorted(p for p in links_dir.iterdir() if p.is_file())
+        with _jobs_lock:
+            _jobs[new_id] = {"tmp_dir": str(tmp_dir), "created_at": time.time()}
+        async with _analyze_sem:
+            return await asyncio.to_thread(
+                _run_analyze, new_id, tmp_dir, idml_path, image_paths, mode, fill_threshold, parsed, opts, state, base_dir
+            )
+    except designcraft_engine.DesignCraftError as exc:
+        logger.error("DesignCraft falló en /preview-texts: %s", exc)
+        _drop_job(new_id, tmp_dir)
+        raise HTTPException(status_code=422, detail=f"No se pudo analizar el IDML: {exc}")
+    except Exception as exc:
+        logger.exception("Error en /preview-texts")
+        _drop_job(new_id, tmp_dir)
         raise HTTPException(status_code=500, detail=str(exc))
 
 
@@ -254,6 +419,72 @@ async def convert_designcraft(file: UploadFile = File(...)):
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+@app.post("/convert-idml")
+async def convert_idml(file: UploadFile = File(...)):
+    """Convierte un IDML en .designcraft conservando las etiquetas de script. Avisos en el header X-Convert-Warnings (JSON)."""
+    name = _safe_filename(file.filename)
+    if not name.lower().endswith(".idml"):
+        raise HTTPException(status_code=422, detail="El archivo debe tener extensión .idml")
+    tmp_dir = Path(tempfile.mkdtemp(prefix="idmlconv-", dir=TEMP_BASE))
+    try:
+        src = tmp_dir / "input.idml"
+        src.write_bytes(await file.read())
+        dst = tmp_dir / "output.designcraft"
+        async with _analyze_sem:
+            warnings = await asyncio.to_thread(designcraft_engine.convert_idml_to_designcraft, src, dst)
+        return Response(
+            content=dst.read_bytes(),
+            media_type="application/octet-stream",
+            headers={"X-Convert-Warnings": json.dumps(warnings, ensure_ascii=True)},
+        )
+    except designcraft_engine.DesignCraftError as exc:
+        logger.error("Conversión IDML falló: %s", exc)
+        raise HTTPException(status_code=422, detail=f"No se pudo convertir el IDML: {exc}")
+    except Exception as exc:
+        logger.exception("Error en /convert-idml")
+        raise HTTPException(status_code=500, detail=str(exc))
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _link_or_copy(src, dst):
+    """Enlace duro (instantáneo, sin duplicar imágenes grandes) o copia si el sistema de archivos no lo permite."""
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copyfile(src, dst)
+    return dst
+
+
+@app.post("/pdf")
+async def make_pdf(job_id: str = Form(...), clean: bool = Form(False)):
+    """Genera bajo demanda el PDF de un análisis (`clean=true`: sin marcas). Devuelve {"pdf": "assets/<job>/x.pdf"}.
+
+    Los refrescos del editor no exportan PDF (`pdf=false`); se pide aquí al pulsar «Descargar PDF».
+    """
+    if not re.fullmatch(r"[0-9a-f]{32}", job_id):
+        raise HTTPException(status_code=422, detail="job_id no válido")
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+        if job:
+            job["created_at"] = time.time()
+    if not job or not (Path(job["tmp_dir"]) / "input.idml").is_file() or not job.get("state"):
+        raise HTTPException(status_code=410, detail="El análisis expiró: vuelve a generar la vista")
+    tmp_dir = Path(job["tmp_dir"])
+    try:
+        async with _analyze_sem:
+            name = await asyncio.to_thread(
+                designcraft_engine.export_pdf, tmp_dir / "input.idml", job["state"], tmp_dir, clean
+            )
+        return {"pdf": f"assets/{job_id}/{name}"}
+    except designcraft_engine.DesignCraftError as exc:
+        logger.error("DesignCraft falló en /pdf: %s", exc)
+        raise HTTPException(status_code=422, detail=f"No se pudo generar el PDF: {exc}")
+    except Exception as exc:
+        logger.exception("Error en /pdf")
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
 def _drop_job(job_id: str, tmp_dir: Path):
     with _jobs_lock:
         _jobs.pop(job_id, None)
@@ -262,8 +493,8 @@ def _drop_job(job_id: str, tmp_dir: Path):
 
 @app.get("/assets/{job_id}/{file}")
 async def get_asset(job_id: str, file: str):
-    """Sirve un PNG o el PDF de un job. Solo nombres planos, sin rutas."""
-    if not re.fullmatch(r"[0-9a-f]{32}", job_id) or not re.fullmatch(r"(page-\d+(-clean)?\.png|document(-clean)?\.pdf)", file):
+    """Sirve un PNG/WebP o el PDF de un job. Solo nombres planos, sin rutas."""
+    if not re.fullmatch(r"[0-9a-f]{32}", job_id) or not re.fullmatch(r"(page-\d+(-clean)?\.(png|webp)|document(-clean)?\.pdf)", file):
         raise HTTPException(status_code=404, detail="Asset no encontrado")
     with _jobs_lock:
         job = _jobs.get(job_id)
@@ -272,7 +503,7 @@ async def get_asset(job_id: str, file: str):
     path = Path(job["tmp_dir"]) / file
     if not path.is_file():
         raise HTTPException(status_code=404, detail="Asset no encontrado")
-    media = "application/pdf" if file.endswith(".pdf") else "image/png"
+    media = "application/pdf" if file.endswith(".pdf") else "image/webp" if file.endswith(".webp") else "image/png"
     return FileResponse(path, media_type=media)
 
 

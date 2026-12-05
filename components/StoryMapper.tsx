@@ -1,5 +1,5 @@
 
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { IDMLStory, IDMLSpread, ImageFrame, UploadedImage, AnalysisResult } from '../types';
 import { idmlEngine } from '../services/idmlEngine';
 import { rewriteContent, smartTrim, AiConfig } from '../services/gemini';
@@ -19,6 +19,7 @@ import { analyzeIdml } from '../services/previewApi';
 import LogViewer from './LogViewer';
 import { logService } from '../services/logService';
 import { normalizeTag, parseBatchText } from '../utils/tagUtils';
+import { applyStoryEdit, upsertBatchBlock, assignImage, unassignImage, countText } from '../utils/pageEditor';
 import { getLimit } from '../utils/storyLimits';
 import {
   Sparkles,
@@ -46,6 +47,7 @@ import {
   Ghost,
   FileX2,
   Maximize2,
+  PenLine,
   Minimize2,
   Cloud,
   GripVertical,
@@ -135,8 +137,27 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
   const imageInputRef = useRef<HTMLInputElement>(null);
   const [currentImageTag, setCurrentImageTag] = useState<string | null>(null);
   const [isPreviewModalOpen, setIsPreviewModalOpen] = useState(false);
+  const [previewMode, setPreviewMode] = useState<'view' | 'write'>('view');
+  // Texto escrito directamente en los marcos de la página (el editor lo entrega agrupado, con debounce y siempre antes de
+  // cerrar/exportar): va a las historias (isModified) y, si hay texto de inyección por lote, a su bloque ##ETIQUETA
+  // para que la inyección no lo pise. Usa refs: el editor puede llamar con un cierre (closure) ya viejo.
+  const batchTextRef = useRef(batchText);
+  batchTextRef.current = batchText;
+  const storiesRef = useRef(stories);
+  storiesRef.current = stories;
+  const handlePageTextsChange = useCallback((updates: Record<string, string>) => {
+    const entries = Object.entries(updates);
+    if (entries.length === 0) return;
+    setStories(prev => entries.reduce((acc, [label, text]) => applyStoryEdit(acc, label, text), prev));
+    if (batchTextRef.current.trim()) {
+      const next = entries.reduce((acc, [label, text]) => upsertBatchBlock(acc, label, text), batchTextRef.current);
+      batchTextRef.current = next;
+      setBatchText(next);
+    }
+    const ids = entries.flatMap(([label]) => storiesRef.current.filter(s => normalizeTag(s.scriptLabel) === normalizeTag(label)).map(s => s.id));
+    if (ids.length) setModifiedStories(prev => (ids.every(id => prev.has(id)) ? prev : new Set([...prev, ...ids])));
+  }, [setStories, setBatchText]);
 
-  // Estados para imágenes independientes
   // Estados para imágenes independientes
   const [uploadedImages, setUploadedImages] = useState<UploadedImage[]>([]);
   const [isDragging, setIsDragging] = useState(false);
@@ -175,8 +196,9 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
     glossary: ""
   });
 
-  const countWords = (text: string) => text.trim().split(/\s+/).filter(w => w.length > 0).length;
-  const countChars = (text: string) => text.trim().length;
+  // Mismo conteo que el backend y el editor de página (caracteres Unicode, no unidades UTF-16)
+  const countWords = (text: string) => countText(text).words;
+  const countChars = (text: string) => countText(text).chars;
 
   // ── Pestaña Plantilla: render + capacidad real (backend DesignCraft) ──────
   const [templateAnalysis, setTemplateAnalysis] = useState<AnalysisResult | null>(null);
@@ -186,10 +208,15 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
   const [verifyLoading, setVerifyLoading] = useState(false);
   const [templateMarks, setTemplateMarks] = useState(true);
   const templateRunId = useRef(0);
+  // Plantilla cuyo análisis está en curso: evita lanzar el mismo /analyze dos veces (p. ej. StrictMode en dev)
+  const templateInFlight = useRef<string | null>(null);
 
-  const runTemplateAnalysis = async () => {
+  const runTemplateAnalysis = async (force = true) => {
     const original = idmlEngine.getOriginalBlob();
     if (!original) return;
+    const runKey = `${original.size}:${stories.length}:${stories[0]?.id ?? ''}`;
+    if (!force && templateInFlight.current === runKey) return;
+    templateInFlight.current = runKey;
     const myId = ++templateRunId.current;
     setTemplateLoading(true);
     setTemplateError(null);
@@ -220,6 +247,7 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
       setTemplateError(err?.message || 'No se pudo analizar la plantilla');
     } finally {
       if (myId === templateRunId.current) setTemplateLoading(false);
+      if (templateInFlight.current === runKey) templateInFlight.current = null;
     }
   };
 
@@ -291,7 +319,7 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
     let m;
     while ((m = regex.exec(batchText)) !== null) {
       const content = m[2] || '';
-      counts[m[1].trim().toUpperCase()] = { chars: content.trim().length, words: content.trim().split(/\s+/).filter(w => w.length > 0).length };
+      counts[m[1].trim().toUpperCase()] = countText(content);
     }
     return counts;
   }, [batchText, templateAnalysis]);
@@ -332,6 +360,11 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
 
     return updatedStories;
   };
+
+  // Historias efectivas para la previsualización: se recalculan solo si cambian el texto por lote o las historias
+  // (no en cada render del mapeador)
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const previewStories = useMemo(() => (batchText.trim() ? injectBatchContentIntoStories(batchText, stories) : stories), [batchText, stories]);
 
   const storiesWithOverflow = useMemo(() =>
     stories.filter(s => countChars(s.content) > getLimit(s)),
@@ -400,7 +433,7 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
   useEffect(() => {
     if (stories.length > 0) {
       setTemplateAnalysis(null);
-      runTemplateAnalysis();
+      runTemplateAnalysis(false);
     }
   }, [stories.length]);
 
@@ -669,6 +702,30 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
         URL.revokeObjectURL(image.preview);
       }
       return prev.filter(img => img.id !== id);
+    });
+  };
+
+  // Foto asignada desde "Escribir en la página": mismo estado que la pestaña IMÁGENES (customName = etiqueta del marco)
+  const assignPhotoToLabel = (label: string, file: File) => {
+    if (!file.type.startsWith('image/')) return;
+    const item: UploadedImage = {
+      file,
+      customName: tagToFileName(label),
+      id: `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
+      preview: URL.createObjectURL(file),
+    };
+    setUploadedImages(prev => {
+      const { next, replaced } = assignImage(prev, item);
+      if (replaced?.preview) URL.revokeObjectURL(replaced.preview);
+      return next;
+    });
+  };
+
+  const unassignPhotoFromLabel = (label: string) => {
+    setUploadedImages(prev => {
+      const { next, removed } = unassignImage(prev, label);
+      if (removed?.preview) URL.revokeObjectURL(removed.preview);
+      return next;
     });
   };
 
@@ -1158,11 +1215,19 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
                     </button>
                   )}
                   <button
-                    onClick={() => setIsPreviewModalOpen(true)}
+                    onClick={() => { setPreviewMode('view'); setIsPreviewModalOpen(true); }}
                     disabled={isProcessing}
                     className="flex items-center gap-2 px-4 py-2 bg-white text-indigo-600 rounded-lg font-semibold text-xs border border-indigo-200 hover:bg-indigo-50 transition-colors disabled:opacity-50"
                   >
                     <Eye size={14} /> Ver preview del resultado
+                  </button>
+                  <button
+                    onClick={() => { setPreviewMode('write'); setIsPreviewModalOpen(true); }}
+                    disabled={isProcessing}
+                    className="flex items-center gap-2 px-4 py-2 bg-white text-indigo-600 rounded-lg font-semibold text-xs border border-indigo-200 hover:bg-indigo-50 transition-colors disabled:opacity-50"
+                    title="Escribir directamente en los marcos de la página"
+                  >
+                    <PenLine size={14} /> Escribir en la página
                   </button>
                   <button
                     onClick={() => setShowFolioModal(true)}
@@ -1326,7 +1391,7 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
               </p>
               <div className="flex items-center gap-2">
                 <button
-                  onClick={runTemplateAnalysis}
+                  onClick={() => runTemplateAnalysis()}
                   disabled={templateLoading}
                   className="px-3 py-2 border border-gray-200 bg-white text-gray-600 rounded-xl font-black text-[10px] tracking-widest uppercase hover:bg-gray-50 disabled:opacity-50 flex items-center gap-2"
                 >
@@ -1718,10 +1783,15 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
       <PreviewModal
         isOpen={isPreviewModalOpen}
         onClose={() => setIsPreviewModalOpen(false)}
-        stories={batchText.trim() ? injectBatchContentIntoStories(batchText, stories) : stories}
+        stories={previewStories}
         spreads={spreads}
         imagesFolderId={imagesFolderId}
         uploadedImages={uploadedImages}
+        initialMode={previewMode}
+        onStoryTextsChange={handlePageTextsChange}
+        onAssignImage={assignPhotoToLabel}
+        onRemoveImage={unassignPhotoFromLabel}
+        aiConfig={aiConfig}
       />
       {showLogs && <LogViewer onClose={() => setShowLogs(false)} />}
     </div>

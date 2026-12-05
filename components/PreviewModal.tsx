@@ -1,9 +1,14 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { X, Eye, Loader2, Download, AlertCircle, CheckCircle2, Maximize2, Image as ImageIcon, AlertTriangle, EyeOff, ArrowDownToLine } from 'lucide-react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { X, Eye, Loader2, Download, AlertCircle, CheckCircle2, Maximize2, Image as ImageIcon, AlertTriangle, EyeOff, ArrowDownToLine, PenLine } from 'lucide-react';
 import { IDMLStory, IDMLSpread, UploadedImage, AnalysisResult } from '../types';
 import { idmlEngine } from '../services/idmlEngine';
-import { analyzeIdml, fetchAsset } from '../services/previewApi';
+import { analyzeIdml, previewTexts, requestPdf, fetchAsset } from '../services/previewApi';
+import type { RenderOptions } from '../services/previewApi';
 import { PageCanvas } from './PageCanvas';
+import { PageEditor } from './PageEditor';
+import type { PageEditorHandle } from './PageEditor';
+import type { AiConfig } from '../services/gemini';
+import { textsDiffer, textsForFrames, imagesSignature, applyStoryEdit } from '../utils/pageEditor';
 
 interface PreviewModalProps {
     isOpen: boolean;
@@ -12,11 +17,27 @@ interface PreviewModalProps {
     spreads: IDMLSpread[];
     imagesFolderId?: string;
     uploadedImages?: UploadedImage[];
+    /** Modo con el que se abre: ver la previsualización o escribir directamente en los marcos de la página. */
+    initialMode?: 'view' | 'write';
+    /**
+     * Edición desde "Escribir en la página": el editor entrega lo escrito agrupado ({etiqueta: texto}, con debounce y
+     * siempre antes de cerrar/exportar); el padre lo guarda en las historias (isModified) y en el texto por lote.
+     */
+    onStoryTextsChange?: (updates: Record<string, string>) => void;
+    /** Foto soltada/elegida sobre un marco de imagen: el padre la liga a la etiqueta (mismo estado que la pestaña IMÁGENES). */
+    onAssignImage?: (label: string, file: File) => void;
+    /** Quitar la foto de una etiqueta. */
+    onRemoveImage?: (label: string) => void;
+    /** Tono y reglas de IA del proyecto, para "Ajustar a la medida" en el panel del marco. */
+    aiConfig?: AiConfig;
 }
 
 const fmt = (n: number) => n.toLocaleString('es-CO');
 
-export const PreviewModal: React.FC<PreviewModalProps> = ({ isOpen, onClose, stories, uploadedImages = [] }) => {
+/** Render ligero del editor: sin PDF ni marcas, solo la primera página y en WebP (el resto se pide al navegar). */
+const EDITOR_FIRST_RENDER: RenderOptions = { pdf: false, marks: false, pages: [0], scale: 1.5, format: 'webp' };
+
+export const PreviewModal: React.FC<PreviewModalProps> = ({ isOpen, onClose, stories, uploadedImages = [], initialMode = 'view', onStoryTextsChange, onAssignImage, onRemoveImage, aiConfig }) => {
     const [showMarks, setShowMarks] = useState(true);
     const [includeImages, setIncludeImages] = useState(uploadedImages.length > 0);
     const [analysis, setAnalysis] = useState<AnalysisResult | null>(null);
@@ -26,6 +47,31 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({ isOpen, onClose, sto
     const [isFullScreen, setIsFullScreen] = useState(false);
     const [focus, setFocus] = useState<{ label: string; nonce: number } | null>(null);
     const requestId = useRef(0);
+    const [mode, setMode] = useState<'view' | 'write'>(initialMode);
+    // Textos con los que se renderizó el análisis mostrado ({etiqueta: texto})
+    const [renderedTexts, setRenderedTexts] = useState<Record<string, string>>({});
+    // Firma de las imágenes con las que se renderizó el análisis mostrado
+    const [renderedImagesSig, setRenderedImagesSig] = useState('');
+    const storiesRef = useRef(stories);
+    storiesRef.current = stories;
+    const modeRef = useRef(mode);
+    modeRef.current = mode;
+    const wasOpen = useRef(false);
+    const editorRef = useRef<PageEditorHandle>(null);
+    /** Último análisis "al día" generado solo para exportar PDF (texto escrito sin renderizar en el editor). */
+    const pdfJob = useRef<{ key: string; jobId: string } | null>(null);
+
+    /** Lo escrito en el editor llega aquí agrupado: las historias vigentes se actualizan ya (síncrono) para exportar/regenerar sin esperar al render del padre. */
+    const handleTextsChange = useCallback((updates: Record<string, string>) => {
+        let next = storiesRef.current;
+        for (const [label, text] of Object.entries(updates)) next = applyStoryEdit(next, label, text);
+        storiesRef.current = next;
+        onStoryTextsChange?.(updates);
+    }, [onStoryTextsChange]);
+
+    /** Entrega al padre lo que el editor aún tenga sin propagar (antes de cerrar, exportar o cambiar de modo). */
+    const flushEditor = () => editorRef.current?.flush();
+    const handleClose = () => { flushEditor(); onClose(); };
 
     // Sincronizar includeImages cuando cambian las imágenes cargadas
     useEffect(() => {
@@ -34,29 +80,54 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({ isOpen, onClose, sto
 
     useEffect(() => {
         if (isOpen) {
+            const justOpened = !wasOpen.current;
+            wasOpen.current = true;
+            // En "Escribir en la página" las fotos nuevas las refresca el propio editor: no se vuelve a analizar aquí
+            if (!justOpened && modeRef.current === 'write') return;
+            if (justOpened) {
+                setMode(initialMode);
+                modeRef.current = initialMode;
+            }
             generatePreview();
         } else {
+            wasOpen.current = false;
             requestId.current++;
             setAnalysis(null);
             setError(null);
         }
     }, [isOpen, includeImages]);
 
+    /** IDML actual (con los textos de las historias vigentes) y las imágenes a enviar al backend. */
+    // En el editor de página las fotos asignadas siempre se envían (se ven en el resultado)
+    const sendsImages = () => includeImages || modeRef.current === 'write';
+    const currentImagesSig = () => imagesSignature(sendsImages() ? uploadedImages : []);
+
+    /** `texts` ({etiqueta: texto}) pisa el contenido de las historias (borradores del editor aún no propagados). */
+    const buildPayload = async (texts?: Record<string, string>) => {
+        const imageUpdates = sendsImages()
+            ? uploadedImages.map(img => ({ tag: img.customName, file: img.file }))
+            : [];
+        let current = storiesRef.current;
+        if (texts) for (const [label, text] of Object.entries(texts)) current = applyStoryEdit(current, label, text);
+        // Copia del zip: no muta el estado del motor
+        return idmlEngine.generatePreviewBlob(current, imageUpdates);
+    };
+
     const generatePreview = async () => {
         const myId = ++requestId.current;
         setIsLoading(true);
         setError(null);
         try {
-            const imageUpdates = includeImages
-                ? uploadedImages.map(img => ({ tag: img.customName, file: img.file }))
-                : [];
-            // Copia del zip: no muta el estado del motor
-            const { blob, images } = await idmlEngine.generatePreviewBlob(stories, imageUpdates);
+            const sentSig = currentImagesSig();
+            const { blob, images } = await buildPayload();
             const totalSize = blob.size + images.reduce((a, i) => a + i.file.size, 0);
             console.log(`[Preview] Enviando payload total: ${(totalSize / 1024 / 1024).toFixed(2)} MB`);
-            const result = await analyzeIdml(blob, images, 'page');
+            // En el editor basta la primera página, sin PDF ni marcas (las demás se renderizan al navegar a ellas)
+            const result = await analyzeIdml(blob, images, 'page', 0.9, undefined, modeRef.current === 'write' ? EDITOR_FIRST_RENDER : {});
             if (myId !== requestId.current) return;
             setAnalysis(result);
+            setRenderedTexts(textsForFrames(result.frames, storiesRef.current));
+            setRenderedImagesSig(sentSig);
         } catch (err: any) {
             if (myId !== requestId.current) return;
             console.error("Preview Error:", err);
@@ -70,7 +141,35 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({ isOpen, onClose, sto
         if (!analysis) return;
         setIsDownloading(true);
         try {
-            const blob = await fetchAsset(clean ? (analysis.pdfClean ?? analysis.pdf) : analysis.pdf);
+            flushEditor();
+            let jobId = analysis.jobId;
+            let path = clean ? (analysis.pdfClean ?? null) : analysis.pdf;
+            // El PDF sale del análisis mostrado: si hay texto o fotos sin renderizar, se genera antes un análisis al día
+            if (modeRef.current === 'write') {
+                const texts = textsForFrames(analysis.frames, storiesRef.current);
+                const sig = currentImagesSig();
+                if (textsDiffer(texts, renderedTexts) || sig !== renderedImagesSig) {
+                    // Misma versión que la última descarga: se reutiliza su análisis (p. ej. PDF con y sin marcas seguidos)
+                    const key = JSON.stringify([jobId, sig, texts]);
+                    if (pdfJob.current?.key === key) {
+                        jobId = pdfJob.current.jobId;
+                    } else {
+                        let fresh;
+                        if (sig === renderedImagesSig) {
+                            fresh = await previewTexts(jobId, texts, () => buildPayload(texts), { render: EDITOR_FIRST_RENDER });
+                        } else {
+                            const { blob, images } = await buildPayload(texts);
+                            fresh = await analyzeIdml(blob, images, 'page', 0.9, undefined, EDITOR_FIRST_RENDER);
+                        }
+                        jobId = fresh.jobId;
+                        pdfJob.current = { key, jobId };
+                    }
+                    path = null;
+                }
+            }
+            // Los refrescos del editor no exportan PDF: se genera ahora, bajo demanda
+            if (!path) path = await requestPdf(jobId, clean);
+            const blob = await fetchAsset(path);
             const url = URL.createObjectURL(blob);
             const a = document.createElement('a');
             a.href = url;
@@ -86,6 +185,20 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({ isOpen, onClose, sto
         }
     };
 
+    const switchMode = (next: 'view' | 'write') => {
+        if (next === mode) return;
+        flushEditor(); // el texto escrito pasa a las historias antes de salir del editor
+        setMode(next);
+        modeRef.current = next;
+        // Al volver a la vista normal se regenera completo (todas las páginas, con marcas y PDF) si el análisis
+        // viene del editor (parcial) o hay texto escrito sin renderizar
+        if (next === 'view' && analysis && (
+            analysis.pages.some(p => !p.png)
+            || textsDiffer(textsForFrames(analysis.frames, storiesRef.current), renderedTexts)
+            || currentImagesSig() !== renderedImagesSig
+        )) generatePreview();
+    };
+
     if (!isOpen) return null;
 
     const overflowFrames = analysis?.frames.filter(f => f.status === 'overflow') ?? [];
@@ -94,7 +207,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({ isOpen, onClose, sto
     const pageLabel = (p: number | null) => (p == null ? 'fuera de página' : `pág ${p + 1}`);
 
     return (
-        <div className="fixed inset-0 z-[110] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-in fade-in duration-200">
+        <div className="fixed inset-0 z-[110] flex items-center justify-center bg-black/70 p-4 animate-in fade-in duration-200">
             <div className={`bg-white rounded-2xl shadow-2xl flex flex-col overflow-hidden border border-gray-200 transition-all duration-300 ${isFullScreen ? 'w-full h-full' : 'w-[90vw] h-[90vh]'}`}>
 
                 {/* Header */}
@@ -112,7 +225,24 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({ isOpen, onClose, sto
                     </div>
 
                     <div className="flex items-center gap-3">
-                        <div className="flex bg-white rounded-xl border border-gray-200 p-1 shadow-inner">
+                        {onStoryTextsChange && (
+                            <div className="flex bg-white rounded-xl border border-gray-200 p-1 shadow-inner">
+                                <button
+                                    onClick={() => switchMode('view')}
+                                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 ${mode === 'view' ? 'bg-indigo-50 text-indigo-600' : 'text-gray-400 hover:text-gray-600'}`}
+                                >
+                                    <Eye size={14} /> Ver
+                                </button>
+                                <button
+                                    onClick={() => switchMode('write')}
+                                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 ${mode === 'write' ? 'bg-indigo-50 text-indigo-600' : 'text-gray-400 hover:text-gray-600'}`}
+                                    title="Escribir directamente en los marcos de la página"
+                                >
+                                    <PenLine size={14} /> Escribir en la página
+                                </button>
+                            </div>
+                        )}
+                        {mode === 'view' && <div className="flex bg-white rounded-xl border border-gray-200 p-1 shadow-inner">
                             <button
                                 onClick={() => setShowMarks(!showMarks)}
                                 className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 ${showMarks ? 'bg-red-50 text-red-600' : 'text-gray-400 hover:text-gray-600'}`}
@@ -125,7 +255,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({ isOpen, onClose, sto
                             >
                                 {includeImages ? <CheckCircle2 size={14} /> : <ImageIcon size={14} />} Imágenes
                             </button>
-                        </div>
+                        </div>}
 
                         <div className="h-6 w-px bg-gray-200 mx-1"></div>
 
@@ -138,7 +268,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({ isOpen, onClose, sto
                         </button>
 
                         <button
-                            onClick={onClose}
+                            onClick={handleClose}
                             className="p-2 hover:bg-red-50 hover:text-red-600 rounded-lg text-gray-400 transition-colors"
                         >
                             <X size={24} />
@@ -172,8 +302,26 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({ isOpen, onClose, sto
                         </div>
                     )}
 
-                    {analysis && !error && (
+                    {analysis && !error && mode === 'view' && (
                         <PageCanvas analysis={analysis} showMarks={showMarks} onToggleMarks={setShowMarks} focus={focus} className="flex-1" />
+                    )}
+
+                    {analysis && !error && mode === 'write' && onStoryTextsChange && (
+                        <PageEditor
+                            ref={editorRef}
+                            analysis={analysis}
+                            stories={stories}
+                            renderedTexts={renderedTexts}
+                            onTextsChange={handleTextsChange}
+                            buildPayload={buildPayload}
+                            images={uploadedImages}
+                            renderedImagesSig={renderedImagesSig}
+                            onAssignImage={onAssignImage}
+                            onRemoveImage={onRemoveImage}
+                            aiConfig={aiConfig}
+                            onAnalysis={(result, texts, imagesSig) => { setAnalysis(result); setRenderedTexts(texts); setRenderedImagesSig(imagesSig); }}
+                            className="flex-1"
+                        />
                     )}
 
                     {!analysis && !isLoading && !error && (
@@ -185,7 +333,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({ isOpen, onClose, sto
                 </div>
 
                 {/* Panel resumen de desbordes y faltantes */}
-                {analysis && (overflowFrames.length > 0 || underfillFrames.length > 0) && (
+                {analysis && mode === 'view' && (overflowFrames.length > 0 || underfillFrames.length > 0) && (
                     <div className="border-t border-gray-200 shrink-0 max-h-40 overflow-y-auto">
                         {overflowFrames.length > 0 && (
                             <div className="px-5 py-3 bg-red-50 border-b border-red-100">
@@ -267,7 +415,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({ isOpen, onClose, sto
                             </>
                         )}
                         <button
-                            onClick={onClose}
+                            onClick={handleClose}
                             className="px-6 py-2 border border-gray-300 text-gray-700 rounded-xl font-bold text-sm hover:bg-gray-50 transition-all"
                         >
                             Cerrar

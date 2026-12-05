@@ -169,13 +169,28 @@ export interface PageRender {
   pxHeight: number;
   png: string; // ruta relativa a la base del API (con marcas dibujadas)
   pngClean?: string; // misma página sin marcas
+  /** false si el refresco no renderizó esta página (png/pngClean vacíos; se renderiza al navegar a ella). */
+  rendered?: boolean;
+  /** Escala (px por pt) con la que se renderizó. */
+  scale?: number;
+}
+
+/** Marco de imagen etiquetado en una página (bounds en pt, relativos a la página). */
+export interface ImageFrameRect {
+  label: string;
+  frameId: number;
+  page: number;
+  bounds: [number, number, number, number];
 }
 
 export interface AnalysisResult {
   jobId: string;
   pages: PageRender[];
   frames: FrameAnalysis[];
-  pdf: string;
+  /** Marcos de imagen etiquetados (ausente en backends antiguos). */
+  images?: ImageFrameRect[];
+  /** PDF con marcas; null si no se exportó en este análisis (se pide bajo demanda con requestPdf). */
+  pdf: string | null;
   /** PDF sin marcas (ausente en backends antiguos). */
   pdfClean?: string | null;
   warnings: string[];

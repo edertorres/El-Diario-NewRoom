@@ -29,6 +29,27 @@ export const fetchAsset = async (relativePath: string): Promise<Blob> => {
   return resp.blob();
 };
 
+/** Opciones de render (por defecto el backend lo hace todo: todas las páginas, PNG a escala 2, marcas y PDF). */
+export interface RenderOptions {
+  /** Exportar el PDF en este análisis (false: se pide luego con requestPdf). */
+  pdf?: boolean;
+  /** Dibujar la capa de marcas (false: solo `pngClean`). */
+  marks?: boolean;
+  /** Páginas a renderizar (0-based); las demás vienen con rendered=false. */
+  pages?: number[];
+  /** Escala del render, 1-2 (px por pt). */
+  scale?: number;
+  format?: 'png' | 'webp';
+}
+
+const appendRenderOptions = (formData: FormData, o: RenderOptions = {}) => {
+  if (o.pdf === false) formData.append('pdf', 'false');
+  if (o.marks === false) formData.append('marks', 'false');
+  if (o.pages && o.pages.length > 0) formData.append('pages', o.pages.join(','));
+  if (o.scale != null) formData.append('scale', String(o.scale));
+  if (o.format) formData.append('format', o.format);
+};
+
 /**
  * Renderiza el IDML con DesignCraft y mide la capacidad de cada frame etiquetado.
  * images: archivos con el nombre exacto con el que están enlazados en el IDML.
@@ -37,24 +58,79 @@ export const analyzeIdml = async (
   idml: Blob,
   images: Array<{ name: string, file: Blob }> = [],
   mode: 'page' | 'template' = 'page',
-  fillThreshold = 0.9
+  fillThreshold = 0.9,
+  signal?: AbortSignal,
+  render: RenderOptions = {}
 ): Promise<AnalysisResult> => {
   const formData = new FormData();
   formData.append('file', idml, 'preview.idml');
   formData.append('mode', mode);
   formData.append('fill_threshold', String(fillThreshold));
+  appendRenderOptions(formData, render);
   images.forEach(img => formData.append('images', img.file, img.name));
 
   const resp = await fetch(`${getApiUrl()}/analyze`, {
     method: 'POST',
     headers: getAuthHeaders(),
     body: formData,
+    signal,
   });
   if (!resp.ok) {
     const err = await resp.json().catch(() => ({ detail: 'Error al analizar el IDML' }));
     throw new Error(err.detail || 'Error al analizar el IDML');
   }
   return resp.json();
+};
+
+/**
+ * Re-analiza con los textos actuales ({etiqueta: texto}) reutilizando en el backend el análisis previo
+ * (`jobId`), sin volver a subir el IDML. Si el job expiró (410/404) o el backend no tiene el endpoint
+ * (404/405), usa `fallback` para obtener el IDML actual (ya con los textos) y lo analiza completo.
+ */
+export const previewTexts = async (
+  jobId: string,
+  texts: Record<string, string>,
+  fallback: () => Promise<{ blob: Blob, images: Array<{ name: string, file: Blob }> }>,
+  opts: { mode?: 'page' | 'template', fillThreshold?: number, signal?: AbortSignal, render?: RenderOptions } = {}
+): Promise<AnalysisResult> => {
+  const { mode = 'page', fillThreshold = 0.9, signal, render = {} } = opts;
+  const formData = new FormData();
+  formData.append('job_id', jobId);
+  formData.append('texts', JSON.stringify(texts));
+  formData.append('mode', mode);
+  formData.append('fill_threshold', String(fillThreshold));
+  appendRenderOptions(formData, render);
+
+  const resp = await fetch(`${getApiUrl()}/preview-texts`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: formData,
+    signal,
+  });
+  if (resp.ok) return resp.json();
+  if ([404, 405, 410].includes(resp.status)) {
+    const { blob, images } = await fallback();
+    if (signal?.aborted) throw new DOMException('Abortado', 'AbortError');
+    return analyzeIdml(blob, images, mode, fillThreshold, signal, render);
+  }
+  const err = await resp.json().catch(() => ({ detail: 'Error al actualizar la vista' }));
+  throw new Error(err.detail || 'Error al actualizar la vista');
+};
+
+/**
+ * Genera bajo demanda el PDF de un análisis (los refrescos del editor no lo exportan).
+ * Devuelve la ruta relativa del PDF (para fetchAsset). `clean`: sin marcas.
+ */
+export const requestPdf = async (jobId: string, clean: boolean): Promise<string> => {
+  const formData = new FormData();
+  formData.append('job_id', jobId);
+  formData.append('clean', clean ? 'true' : 'false');
+  const resp = await fetch(`${getApiUrl()}/pdf`, { method: 'POST', headers: getAuthHeaders(), body: formData });
+  if (!resp.ok) {
+    const err = await resp.json().catch(() => ({ detail: 'No se pudo generar el PDF' }));
+    throw new Error(err.detail || 'No se pudo generar el PDF');
+  }
+  return (await resp.json()).pdf;
 };
 
 /**
@@ -81,4 +157,30 @@ export const convertDesigncraft = async (
     warnings = JSON.parse(resp.headers.get('X-Convert-Warnings') || '[]');
   } catch { /* header ausente o inválido */ }
   return { idml: await resp.blob(), warnings };
+};
+
+/**
+ * Convierte un IDML en plantilla .designcraft conservando las etiquetas de script.
+ * Devuelve el .designcraft como Blob y los avisos (etiquetas no conservadas...).
+ */
+export const convertIdmlToDesigncraft = async (
+  file: Blob & { name?: string }
+): Promise<{ designcraft: Blob, warnings: string[] }> => {
+  const formData = new FormData();
+  formData.append('file', file, file.name || 'plantilla.idml');
+
+  const resp = await fetch(`${getApiUrl()}/convert-idml`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: formData,
+  });
+  if (!resp.ok) {
+    const err = await resp.json().catch(() => ({ detail: 'Error al convertir el IDML a DesignCraft' }));
+    throw new Error(err.detail || 'Error al convertir el IDML a DesignCraft');
+  }
+  let warnings: string[] = [];
+  try {
+    warnings = JSON.parse(resp.headers.get('X-Convert-Warnings') || '[]');
+  } catch { /* header ausente o inválido */ }
+  return { designcraft: await resp.blob(), warnings };
 };

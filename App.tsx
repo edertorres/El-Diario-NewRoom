@@ -7,7 +7,7 @@ import TemplateGallery from './components/TemplateGallery';
 import { UserManual } from './components/UserManual';
 import { NextcloudAuthModal } from './components/NextcloudAuthModal';
 import { idmlEngine } from './services/idmlEngine';
-import { convertDesigncraft } from './services/previewApi';
+import { convertDesigncraft, convertIdmlToDesigncraft } from './services/previewApi';
 import { getAppConfig } from './services/driveService';
 import { googleAuth } from './services/googleAuth';
 import { nextcloudAuth } from './services/nextcloudAuth';
@@ -22,6 +22,8 @@ const App = () => {
   const [isLoading, setIsLoading] = useState(false);
   const [isConverting, setIsConverting] = useState(false);
   const [convertWarnings, setConvertWarnings] = useState<string[]>([]);
+  const [convertWarningsTitle, setConvertWarningsTitle] = useState('Avisos de la conversión DesignCraft → IDML:');
+  const [isExporting, setIsExporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [appConfig, setAppConfig] = useState<ReturnType<typeof getAppConfig>>(getAppConfig());
   const [showTemplateGallery, setShowTemplateGallery] = useState(false);
@@ -93,6 +95,7 @@ const App = () => {
         source = new File([idml], file.name.replace(/\.designcraft$/i, '') + '.idml', {
           type: 'application/vnd.adobe.indesign-idml-package',
         });
+        setConvertWarningsTitle('Avisos de la conversión DesignCraft → IDML:');
         setConvertWarnings(warnings);
       }
       const result = await idmlEngine.loadFile(source);
@@ -106,6 +109,34 @@ const App = () => {
     } finally {
       setIsLoading(false);
       setIsConverting(false);
+    }
+  };
+
+  const handleExportDesigncraft = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!file.name.toLowerCase().endsWith('.idml')) {
+      setError('Por favor selecciona un archivo .idml válido');
+      return;
+    }
+    setError(null);
+    setConvertWarnings([]);
+    setIsExporting(true);
+    try {
+      const { designcraft, warnings } = await convertIdmlToDesigncraft(file);
+      const url = URL.createObjectURL(designcraft);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = file.name.replace(/\.idml$/i, '') + '.designcraft';
+      a.click();
+      URL.revokeObjectURL(url);
+      setConvertWarningsTitle('Avisos de la conversión IDML → DesignCraft:');
+      setConvertWarnings(warnings);
+    } catch (err) {
+      setError(`Error al convertir a DesignCraft: ${err instanceof Error ? err.message : 'archivo no válido'}`);
+    } finally {
+      setIsExporting(false);
     }
   };
 
@@ -208,7 +239,7 @@ const App = () => {
           <div className="mb-4 bg-amber-50 text-amber-800 p-3 rounded-lg flex items-start gap-2 text-sm">
             <AlertTriangle size={16} className="mt-0.5 shrink-0" />
             <div className="flex-1">
-              <strong>Avisos de la conversión DesignCraft → IDML:</strong>
+              <strong>{convertWarningsTitle}</strong>
               <ul className="list-disc ml-5">
                 {convertWarnings.map((w, i) => <li key={i}>{w}</li>)}
               </ul>
@@ -302,6 +333,19 @@ const App = () => {
                         {isConverting ? "Convirtiendo plantilla DesignCraft..." : isLoading ? "Analizando Estructura IDML..." : "Seleccionar plantilla (.idml o .designcraft)"}
                       </button>
                     </div>
+                  </div>
+                  <div className="mt-6 relative">
+                    <input
+                      type="file"
+                      accept=".idml"
+                      onChange={handleExportDesigncraft}
+                      className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                      disabled={isExporting}
+                    />
+                    <button className="w-full bg-white hover:bg-gray-50 text-gray-600 font-medium py-3 px-6 rounded-lg transition-all border border-gray-200 flex items-center justify-center gap-2 text-sm">
+                      <FileType size={16} />
+                      {isExporting ? "Convirtiendo..." : "Plantilla para DesignCraft (.designcraft): convertir un IDML"}
+                    </button>
                   </div>
                   <div className="mt-8 pt-6 border-t border-gray-100">
                     <button
