@@ -26,6 +26,8 @@ export interface IDMLStory {
   isModified?: boolean;
   initialWordCount?: number;
   initialCharCount?: number;
+  capacityChars?: number;   // Capacidad real medida por el backend (caracteres)
+  capacityWords?: number;   // Capacidad real medida por el backend (palabras)
   scriptLabel?: string;
   paragraphs?: IDMLParagraph[];
 }
@@ -131,4 +133,50 @@ declare global {
   interface Window {
     JSZip: any;
   }
+}
+
+// ── Análisis de preview (backend /analyze) ──────────────────────────────────
+export type FrameStatus = 'ok' | 'overflow' | 'underfill' | 'empty';
+
+export interface FrameRect {
+  frameId: number;
+  page: number | null;
+  bounds: [number, number, number, number]; // pt relativos a la página
+}
+
+export interface FrameAnalysis {
+  label: string;
+  storyId: number;
+  frameIds: number[];
+  page: number | null;
+  bounds: [number, number, number, number] | null;
+  rects: FrameRect[];
+  chars: number;
+  words: number;
+  capacityChars: number | null;
+  capacityWords: number | null;
+  oversetChars: number;
+  oversetWords: number;
+  fillPct: number | null;
+  status: FrameStatus;
+}
+
+export interface PageRender {
+  index: number;
+  width: number;
+  height: number;
+  pxWidth: number;
+  pxHeight: number;
+  png: string; // ruta relativa a la base del API (con marcas dibujadas)
+  pngClean?: string; // misma página sin marcas
+}
+
+export interface AnalysisResult {
+  jobId: string;
+  pages: PageRender[];
+  frames: FrameAnalysis[];
+  pdf: string;
+  /** PDF sin marcas (ausente en backends antiguos). */
+  pdfClean?: string | null;
+  warnings: string[];
 }

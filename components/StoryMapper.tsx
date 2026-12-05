@@ -1,6 +1,6 @@
 
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { IDMLStory, IDMLSpread, ImageFrame, UploadedImage } from '../types';
+import { IDMLStory, IDMLSpread, ImageFrame, UploadedImage, AnalysisResult } from '../types';
 import { idmlEngine } from '../services/idmlEngine';
 import { rewriteContent, smartTrim, AiConfig } from '../services/gemini';
 import { uploadFile } from '../services/driveApi';
@@ -9,12 +9,17 @@ import { googleAuth } from '../services/googleAuth';
 import { nextcloudAuth } from '../services/nextcloudAuth';
 import { storageManager } from '../services/storage/StorageManager';
 import DestinationFolderSelector from './DestinationFolderSelector';
+import FolioFields from './FolioFields';
+import { FolioForm, emptyFolioForm, folioFormToValues, formatSpanishDate } from '../utils/folio';
 import { MonacoEditor } from './MonacoEditor';
 import { WordCountIndicator } from './WordCountIndicator';
 import { PreviewModal } from './PreviewModal';
+import { PageCanvas, CurrentCount } from './PageCanvas';
+import { analyzeIdml } from '../services/previewApi';
 import LogViewer from './LogViewer';
 import { logService } from '../services/logService';
 import { normalizeTag, parseBatchText } from '../utils/tagUtils';
+import { getLimit } from '../utils/storyLimits';
 import {
   Sparkles,
   Download,
@@ -100,7 +105,7 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
   const [searchTerm, setSearchTerm] = useState("");
   const [showUntagged, setShowUntagged] = useState(false);
   const [sidebarTab, setSidebarTab] = useState<'text' | 'images'>('text');
-  const [activeTab, setActiveTab] = useState<'editor' | 'batch'>('batch');
+  const [activeTab, setActiveTab] = useState<'editor' | 'batch' | 'template'>('batch');
   const [batchLog, setBatchLog] = useState<{ success: number, total: number, sobrantes: number } | null>(null);
   const [invalidTags, setInvalidTags] = useState<string[]>([]);
   const [showOrphanAlert, setShowOrphanAlert] = useState(false);
@@ -112,6 +117,20 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
   const [previewLoading, setPreviewLoading] = useState(false);
   const [lastDestinationFolderPath, setLastDestinationFolderPath] = useState<string | null>(null);
   const [useRelativeLinks, setUseRelativeLinks] = useState<boolean>(true);
+  // Folio (fecha/sección/nº página) a escribir en el IDML final; vacío = el de la plantilla
+  const [folio, setFolio] = useState<FolioForm>(emptyFolioForm);
+  const [templateFolio, setTemplateFolio] = useState<{ date: string; section: string; page: string } | null>(null);
+  const [showFolioModal, setShowFolioModal] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    idmlEngine.getTemplateFolio().then(t => {
+      if (!alive) return;
+      setTemplateFolio(t ? { date: t.date ? formatSpanishDate(t.date) : '', section: t.section ?? '', page: t.pageNumber != null ? String(t.pageNumber) : '' } : null);
+    }).catch(() => { if (alive) setTemplateFolio(null); });
+    return () => { alive = false; };
+  }, [templateName, stories.length]);
+  // El motor aplica el folio en todos los blobs (preview, descarga y subida)
+  useEffect(() => { idmlEngine.setFolio(folioFormToValues(folio)); }, [folio]);
 
   const imageInputRef = useRef<HTMLInputElement>(null);
   const [currentImageTag, setCurrentImageTag] = useState<string | null>(null);
@@ -158,6 +177,66 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
 
   const countWords = (text: string) => text.trim().split(/\s+/).filter(w => w.length > 0).length;
   const countChars = (text: string) => text.trim().length;
+
+  // ── Pestaña Plantilla: render + capacidad real (backend DesignCraft) ──────
+  const [templateAnalysis, setTemplateAnalysis] = useState<AnalysisResult | null>(null);
+  const [templateLoading, setTemplateLoading] = useState(false);
+  const [templateError, setTemplateError] = useState<string | null>(null);
+  const [verifiedAnalysis, setVerifiedAnalysis] = useState<{ result: AnalysisResult, text: string } | null>(null);
+  const [verifyLoading, setVerifyLoading] = useState(false);
+  const [templateMarks, setTemplateMarks] = useState(true);
+  const templateRunId = useRef(0);
+
+  const runTemplateAnalysis = async () => {
+    const original = idmlEngine.getOriginalBlob();
+    if (!original) return;
+    const myId = ++templateRunId.current;
+    setTemplateLoading(true);
+    setTemplateError(null);
+    setVerifiedAnalysis(null);
+    try {
+      const result = await analyzeIdml(original, [], 'template');
+      if (myId !== templateRunId.current) return;
+      setTemplateAnalysis(result);
+      // Guardar la capacidad real en las historias (casando por etiqueta)
+      const capByLabel = new Map<string, { chars: number | null, words: number | null }>();
+      result.frames.forEach(f => {
+        const key = normalizeTag(f.label);
+        if (key && !capByLabel.has(key)) capByLabel.set(key, { chars: f.capacityChars, words: f.capacityWords });
+      });
+      setStories(prev => prev.map(st => {
+        const cap = capByLabel.get(normalizeTag(st.scriptLabel));
+        if (!cap) return st;
+        return {
+          ...st,
+          capacityChars: cap.chars ?? undefined,
+          capacityWords: cap.words ?? undefined,
+        };
+      }));
+    } catch (err: any) {
+      if (myId !== templateRunId.current) return;
+      // Sin backend: se sigue con initialCharCount
+      console.warn('[Plantilla] No se pudo analizar la plantilla, se usa initialCharCount:', err);
+      setTemplateError(err?.message || 'No se pudo analizar la plantilla');
+    } finally {
+      if (myId === templateRunId.current) setTemplateLoading(false);
+    }
+  };
+
+  const handleVerifyWithText = async () => {
+    setVerifyLoading(true);
+    setTemplateError(null);
+    try {
+      const injected = injectBatchContentIntoStories(batchText, stories);
+      const { blob } = await idmlEngine.generatePreviewBlob(injected, []);
+      const result = await analyzeIdml(blob, [], 'page');
+      setVerifiedAnalysis({ result, text: batchText });
+    } catch (err: any) {
+      setTemplateError(err?.message || 'No se pudo verificar con tu texto');
+    } finally {
+      setVerifyLoading(false);
+    }
+  };
   const getParentFolderName = (path?: string | null): string => {
     if (!path) return "";
     const parts = path.split('/').filter(Boolean);
@@ -194,7 +273,7 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
     stories.forEach((s) => {
       if (s.scriptLabel) {
         const key = normalizeTag(s.scriptLabel);
-        limits[key] = s.initialCharCount || 0;
+        limits[key] = getLimit(s);
       }
     });
     return limits;
@@ -202,6 +281,20 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
 
   const batchCharCounts = getBatchCharCounts();
   const batchLimits = getBatchLimits();
+
+  // Conteos actuales en vivo (mismas reglas que countChars/countWords) para la pestaña Plantilla
+  const templateLiveCounts = useMemo(() => {
+    const counts: Record<string, CurrentCount> = {};
+    if (!batchText.trim()) return counts;
+    templateAnalysis?.frames.forEach(f => { counts[normalizeTag(f.label)] = { chars: 0, words: 0 }; });
+    const regex = /##([A-Za-z0-9_]+)\s*\n([\s\S]*?)(?=\n##|$)/g;
+    let m;
+    while ((m = regex.exec(batchText)) !== null) {
+      const content = m[2] || '';
+      counts[m[1].trim().toUpperCase()] = { chars: content.trim().length, words: content.trim().split(/\s+/).filter(w => w.length > 0).length };
+    }
+    return counts;
+  }, [batchText, templateAnalysis]);
 
 
   // Función reutilizable para inyectar contenido del batchText en stories (sin modificar estado)
@@ -241,7 +334,7 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
   };
 
   const storiesWithOverflow = useMemo(() =>
-    stories.filter(s => countChars(s.content) > (s.initialCharCount || 0)),
+    stories.filter(s => countChars(s.content) > getLimit(s)),
     [stories]
   );
 
@@ -303,6 +396,14 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
     }
   }, [stories]);
 
+  // Analizar la plantilla original al cargarla (capacidad real por frame)
+  useEffect(() => {
+    if (stories.length > 0) {
+      setTemplateAnalysis(null);
+      runTemplateAnalysis();
+    }
+  }, [stories.length]);
+
   // Auto-aplicar batchText cuando cambian las stories (ej: al cargar nueva plantilla)
   useEffect(() => {
     if (batchText.trim() && stories.length > 0) {
@@ -344,7 +445,7 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
     if (!selectedStoryId) return;
     const story = stories.find(s => s.id === selectedStoryId);
     setIsProcessing(true);
-    const newText = await rewriteContent(editedContent, story?.scriptLabel || "", aiPrompt || "Mejora la redacción.", aiConfig);
+    const newText = await rewriteContent(editedContent, story?.scriptLabel || "", aiPrompt || "Mejora la redacción.", aiConfig, 'deepseek', getLimit(story) || undefined);
     setEditedContent(newText);
     setStories(prev => prev.map(s =>
       s.id === selectedStoryId ? { ...s, content: newText, isModified: true } : s
@@ -359,7 +460,7 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
     const updatedStories = [...stories];
     for (const story of storiesWithOverflow) {
       // Usar el límite de caracteres original para el recorte inteligente
-      const trimmedText = await smartTrim(story.content, story.initialCharCount || 100, aiConfig);
+      const trimmedText = await smartTrim(story.content, getLimit(story) || 100, aiConfig);
       const idx = updatedStories.findIndex(s => s.id === story.id);
       if (idx !== -1) {
         updatedStories[idx] = { ...updatedStories[idx], content: trimmedText, isModified: true };
@@ -785,7 +886,7 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
               <>
                 {filteredStories.map(story => {
                   const currentCharCount = countChars(story.content);
-                  const originalCharCount = story.initialCharCount || 0;
+                  const originalCharCount = getLimit(story);
                   const normalizedStoryLabel = normalizeTag(story.scriptLabel);
                   const isMissingFromBatch = batchLog && story.scriptLabel && !lastBatchLabels.has(normalizedStoryLabel) && normalizedStoryLabel !== "SOBRANTES";
                   const statusColor = currentCharCount > originalCharCount ? 'text-red-600' : currentCharCount < originalCharCount ? 'text-amber-600' : 'text-green-600';
@@ -990,6 +1091,7 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
             <>
               <button onClick={() => setActiveTab('batch')} className={`flex-1 py-4 flex items-center justify-center gap-2 font-black text-xs uppercase tracking-widest transition-all border-b-2 ${activeTab === 'batch' ? 'bg-white border-indigo-600 text-indigo-700' : 'text-gray-400 border-transparent hover:text-gray-600'}`}><ClipboardList size={16} /> Carga Rápida (##)</button>
               <button onClick={() => setActiveTab('editor')} className={`flex-1 py-4 flex items-center justify-center gap-2 font-black text-xs uppercase tracking-widest transition-all border-b-2 ${activeTab === 'editor' ? 'bg-white border-indigo-600 text-indigo-700' : 'text-gray-400 border-transparent hover:text-gray-600'}`}><Edit3 size={16} /> Editor Individual</button>
+              <button onClick={() => setActiveTab('template')} className={`flex-1 py-4 flex items-center justify-center gap-2 font-black text-xs uppercase tracking-widest transition-all border-b-2 ${activeTab === 'template' ? 'bg-white border-indigo-600 text-indigo-700' : 'text-gray-400 border-transparent hover:text-gray-600'}`}><Eye size={16} /> Plantilla</button>
               <button onClick={() => setShowAiSettings(true)} className="px-6 border-l border-gray-200 hover:bg-white transition-all text-indigo-600 flex items-center gap-2 text-[10px] font-black uppercase tracking-widest"><Settings2 size={16} /> Reglas IA</button>
             </>
           ) : (
@@ -1061,6 +1163,13 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
                     className="flex items-center gap-2 px-4 py-2 bg-white text-indigo-600 rounded-lg font-semibold text-xs border border-indigo-200 hover:bg-indigo-50 transition-colors disabled:opacity-50"
                   >
                     <Eye size={14} /> Ver preview del resultado
+                  </button>
+                  <button
+                    onClick={() => setShowFolioModal(true)}
+                    className="flex items-center gap-2 px-4 py-2 bg-white text-slate-700 rounded-lg font-semibold text-xs border border-slate-200 hover:bg-slate-50 transition-colors"
+                    title="Fecha, sección y número de página del folio"
+                  >
+                    Folio{folioFormToValues(folio) ? ' ✓' : ''}
                   </button>
                   <button
                     onClick={handleBatchInject}
@@ -1205,6 +1314,57 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
               />
             </div>
           </div>
+        ) : activeTab === 'template' ? (
+          <div className="flex-1 flex flex-col bg-white overflow-hidden relative">
+            <div className="bg-indigo-50/50 border-b border-indigo-100 px-6 py-3 flex items-center justify-between shrink-0 gap-4">
+              <p className="text-[11px] font-bold text-indigo-700">
+                {verifiedAnalysis && verifiedAnalysis.text === batchText
+                  ? 'Verificado con tu texto: desborde y llenado exactos del render.'
+                  : batchText.trim()
+                    ? 'Conteos en vivo de tu texto frente a la capacidad real de cada frame.'
+                    : 'Plantilla original: caracteres y palabras del relleno frente a la capacidad.'}
+              </p>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={runTemplateAnalysis}
+                  disabled={templateLoading}
+                  className="px-3 py-2 border border-gray-200 bg-white text-gray-600 rounded-xl font-black text-[10px] tracking-widest uppercase hover:bg-gray-50 disabled:opacity-50 flex items-center gap-2"
+                >
+                  <RefreshCw size={12} className={templateLoading ? 'animate-spin' : ''} /> Reanalizar
+                </button>
+                <button
+                  onClick={handleVerifyWithText}
+                  disabled={verifyLoading || templateLoading || !batchText.trim()}
+                  className="bg-indigo-600 text-white px-4 py-2 rounded-xl font-black text-[10px] tracking-widest uppercase hover:bg-indigo-700 shadow-md disabled:opacity-50 flex items-center gap-2"
+                >
+                  {verifyLoading ? <Loader2 className="animate-spin" size={12} /> : <CheckCircle size={12} />} Verificar con mi texto
+                </button>
+              </div>
+            </div>
+            {templateError && (
+              <div className="px-6 py-2 bg-red-50 border-b border-red-100 text-xs font-bold text-red-700 flex items-center gap-2 shrink-0">
+                <AlertCircle size={14} /> {templateError}. Se usan los conteos originales de la plantilla.
+              </div>
+            )}
+            {templateLoading && !templateAnalysis ? (
+              <div className="flex-1 flex flex-col items-center justify-center text-gray-400">
+                <Loader2 className="animate-spin text-indigo-600 mb-3" size={36} />
+                <p className="font-bold uppercase tracking-widest text-xs">Renderizando plantilla...</p>
+              </div>
+            ) : (verifiedAnalysis && verifiedAnalysis.text === batchText) || templateAnalysis ? (
+              <PageCanvas
+                className="flex-1"
+                analysis={(verifiedAnalysis && verifiedAnalysis.text === batchText) ? verifiedAnalysis.result : templateAnalysis!}
+                currentCounts={(verifiedAnalysis && verifiedAnalysis.text === batchText) ? undefined : templateLiveCounts}
+                showMarks={templateMarks}
+                onToggleMarks={setTemplateMarks}
+              />
+            ) : (
+              <div className="flex-1 flex items-center justify-center text-gray-400 p-12 text-center font-bold uppercase tracking-widest text-xs">
+                {templateError ? 'Vista de plantilla no disponible' : 'Sin vista de plantilla'}
+              </div>
+            )}
+          </div>
         ) : (
           selectedStory ? (
             <>
@@ -1213,7 +1373,7 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
                 <div className="flex items-center gap-4">
                   <WordCountIndicator
                     current={countChars(editedContent)}
-                    original={selectedStory.initialCharCount || 0}
+                    original={getLimit(selectedStory)}
                     showPercentage={true}
                   />
                 </div>
@@ -1230,6 +1390,19 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
         )}
       </div>
 
+      {showFolioModal && (
+        <div className="fixed inset-0 bg-black/40 backdrop-blur-sm z-[100] flex items-center justify-center p-6">
+          <div className="w-full max-w-2xl bg-white rounded-xl shadow-lg p-6">
+            <FolioFields value={folio} onChange={setFolio} template={templateFolio} />
+            <p className="mt-2 text-[11px] text-gray-500">Se aplica al preview, a la descarga y a la subida. Al elegir carpetas de destino se prellena desde sus nombres.</p>
+            <div className="flex justify-end gap-2 mt-4">
+              <button onClick={() => setFolio(emptyFolioForm)} className="px-4 py-2 text-xs border border-gray-300 rounded-lg hover:bg-gray-50">Usar la de la plantilla</button>
+              <button onClick={() => setShowFolioModal(false)} className="px-4 py-2 text-xs bg-indigo-600 text-white rounded-lg hover:bg-indigo-700">Listo</button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Modal de selección de destino */}
       {showDestinationSelector && (
         <div className="fixed inset-0 bg-black/40 backdrop-blur-sm z-[100] flex items-center justify-center p-6">
@@ -1238,8 +1411,11 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
               destinationRootFolderId={(storageManager.activeProvider.id === 'nextcloud'
                 ? (getAppConfig().nextcloud?.destinationRootPath || getAppConfig().nextcloud?.destinationRootFolderId)
                 : getAppConfig().google?.destinationRootFolderId) || ''}
-              onSelect={async (folderId, folderPath) => {
+              templateFolio={templateFolio}
+              onSelect={async (folderId, folderPath, folioForm) => {
                 setShowDestinationSelector(false);
+                setFolio(folioForm);
+                idmlEngine.setFolio(folioFormToValues(folioForm));
                 setIsUploading(true);
                 setUploadSuccess(null);
 

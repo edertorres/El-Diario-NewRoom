@@ -7,6 +7,7 @@ import TemplateGallery from './components/TemplateGallery';
 import { UserManual } from './components/UserManual';
 import { NextcloudAuthModal } from './components/NextcloudAuthModal';
 import { idmlEngine } from './services/idmlEngine';
+import { convertDesigncraft } from './services/previewApi';
 import { getAppConfig } from './services/driveService';
 import { googleAuth } from './services/googleAuth';
 import { nextcloudAuth } from './services/nextcloudAuth';
@@ -19,6 +20,8 @@ const App = () => {
   const [stories, setStories] = useState<IDMLStory[]>([]);
   const [spreads, setSpreads] = useState<IDMLSpread[]>([]);
   const [isLoading, setIsLoading] = useState(false);
+  const [isConverting, setIsConverting] = useState(false);
+  const [convertWarnings, setConvertWarnings] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [appConfig, setAppConfig] = useState<ReturnType<typeof getAppConfig>>(getAppConfig());
   const [showTemplateGallery, setShowTemplateGallery] = useState(false);
@@ -71,23 +74,38 @@ const App = () => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (!file.name.endsWith('.idml')) {
-      setError("Por favor selecciona un archivo .idml válido");
+    const lowerName = file.name.toLowerCase();
+    const isDesigncraft = lowerName.endsWith('.designcraft');
+    if (!isDesigncraft && !lowerName.endsWith('.idml')) {
+      setError("Por favor selecciona un archivo .idml o .designcraft válido");
       return;
     }
 
     setIsLoading(true);
+    setIsConverting(isDesigncraft);
     setError(null);
+    setConvertWarnings([]);
 
     try {
-      const result = await idmlEngine.loadFile(file);
+      let source: File = file;
+      if (isDesigncraft) {
+        const { idml, warnings } = await convertDesigncraft(file);
+        source = new File([idml], file.name.replace(/\.designcraft$/i, '') + '.idml', {
+          type: 'application/vnd.adobe.indesign-idml-package',
+        });
+        setConvertWarnings(warnings);
+      }
+      const result = await idmlEngine.loadFile(source);
       setStories(result.stories);
       setSpreads(result.spreads);
       setMode(AppMode.MAPPING);
     } catch (err) {
-      setError("Error al analizar el archivo IDML. Asegúrate de que sea un archivo válido.");
+      setError(isDesigncraft
+        ? `Error al convertir la plantilla DesignCraft: ${err instanceof Error ? err.message : 'archivo no válido'}`
+        : "Error al analizar el archivo IDML. Asegúrate de que sea un archivo válido (.idml o .designcraft).");
     } finally {
       setIsLoading(false);
+      setIsConverting(false);
     }
   };
 
@@ -186,6 +204,18 @@ const App = () => {
       </header>
 
       <main className="max-w-[98%] mx-auto px-4 py-6">
+        {convertWarnings.length > 0 && (
+          <div className="mb-4 bg-amber-50 text-amber-800 p-3 rounded-lg flex items-start gap-2 text-sm">
+            <AlertTriangle size={16} className="mt-0.5 shrink-0" />
+            <div className="flex-1">
+              <strong>Avisos de la conversión DesignCraft → IDML:</strong>
+              <ul className="list-disc ml-5">
+                {convertWarnings.map((w, i) => <li key={i}>{w}</li>)}
+              </ul>
+            </div>
+            <button onClick={() => setConvertWarnings([])} className="text-amber-600 hover:text-amber-900">×</button>
+          </div>
+        )}
         {mode === AppMode.UPLOAD && (
           <>
             {showTemplateGallery && (storageMode === 'google' ? appConfig.google : appConfig.nextcloud) ? (
@@ -256,11 +286,11 @@ const App = () => {
                     <div className="relative group">
                       <input
                         type="file"
-                        accept=".idml"
+                        accept=".idml,.designcraft"
                         onChange={(e) => {
                           const file = e.target.files?.[0];
                           if (file) {
-                            setTemplateName(file.name.replace(/\.idml$/i, ''));
+                            setTemplateName(file.name.replace(/\.(idml|designcraft)$/i, ''));
                             setTemplateCategory('Carga local');
                           }
                           handleFileUpload(e);
@@ -269,7 +299,7 @@ const App = () => {
                         disabled={isLoading}
                       />
                       <button className="w-full bg-white hover:bg-gray-50 text-indigo-600 font-semibold py-4 px-6 rounded-lg transition-all shadow-sm border-2 border-indigo-200 hover:border-indigo-300 flex items-center justify-center gap-2">
-                        {isLoading ? "Analizando Estructura IDML..." : "Seleccionar Archivo .idml"}
+                        {isConverting ? "Convirtiendo plantilla DesignCraft..." : isLoading ? "Analizando Estructura IDML..." : "Seleccionar plantilla (.idml o .designcraft)"}
                       </button>
                     </div>
                   </div>

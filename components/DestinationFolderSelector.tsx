@@ -3,14 +3,18 @@ import { DriveFolder } from '../types';
 import { listDestinationFolders, listPageFolders, getFolderInfo } from '../services/driveApi';
 import { storageManager } from '../services/storage/StorageManager';
 import { Loader2, Folder, AlertCircle } from 'lucide-react';
+import FolioFields from './FolioFields';
+import { FolioForm, emptyFolioForm, folioFromFolderPath, dateToISO } from '../utils/folio';
 
 interface Props {
   destinationRootFolderId: string;
-  onSelect: (folderId: string, folderPath: string) => void;
+  onSelect: (folderId: string, folderPath: string, folio: FolioForm) => void;
   onCancel: () => void;
+  /** Nº de página que trae la plantilla (prellena el campo si la carpeta no lo indica). */
+  templateFolio?: { date: string; section: string; page: string } | null;
 }
 
-const DestinationFolderSelector: React.FC<Props> = ({ destinationRootFolderId, onSelect, onCancel }) => {
+const DestinationFolderSelector: React.FC<Props> = ({ destinationRootFolderId, onSelect, onCancel, templateFolio }) => {
   const [edicionFolders, setEdicionFolders] = useState<DriveFolder[]>([]);
   const [selectedEdicion, setSelectedEdicion] = useState<string>('');
   const [pageFolders, setPageFolders] = useState<DriveFolder[]>([]);
@@ -18,6 +22,24 @@ const DestinationFolderSelector: React.FC<Props> = ({ destinationRootFolderId, o
   const [loading, setLoading] = useState(true);
   const [loadingPages, setLoadingPages] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [folio, setFolio] = useState<FolioForm>(emptyFolioForm);
+
+  // Prellenar fecha/sección/nº de página con los nombres de carpeta elegidos (editable por el usuario)
+  useEffect(() => {
+    const edicionName = edicionFolders.find(f => f.id === selectedEdicion)?.name || '';
+    const pageName = pageFolders.find(f => f.id === selectedPage)?.name || '';
+    if (!edicionName) { setFolio(emptyFolioForm); return; }
+    const sug = folioFromFolderPath(pageName ? `${edicionName} > ${pageName}` : edicionName, { pageNumber: templateFolio?.page ? parseInt(templateFolio.page, 10) : null });
+    setFolio({
+      date: dateToISO(sug.date),
+      section: pageName ? (sug.section ?? '') : '',
+      page: pageName && sug.pageNumber != null ? String(sug.pageNumber) : (templateFolio?.page ?? ''),
+    });
+  }, [selectedEdicion, selectedPage, edicionFolders, pageFolders]);
+
+  const folioWarnings: string[] = [];
+  if (selectedEdicion && !folio.date) folioWarnings.push('No se pudo leer la fecha de la carpeta de edición: se mantendrá la de la plantilla (puedes escribirla arriba).');
+  if (selectedPage && !folio.section) folioWarnings.push('No se pudo leer la sección de la carpeta de página: se mantendrá la de la plantilla (puedes escribirla arriba).');
 
   useEffect(() => {
     loadEdicionFolders();
@@ -66,10 +88,10 @@ const DestinationFolderSelector: React.FC<Props> = ({ destinationRootFolderId, o
       const edicionName = edicionFolders.find(f => f.id === selectedEdicion)?.name || '';
       const pageName = pageFolders.find(f => f.id === selectedPage)?.name || '';
       const folderPath = `${edicionName} > ${pageName}`;
-      onSelect(selectedPage, folderPath);
+      onSelect(selectedPage, folderPath, folio);
     } else if (selectedEdicion) {
       const edicionName = edicionFolders.find(f => f.id === selectedEdicion)?.name || '';
-      onSelect(selectedEdicion, edicionName);
+      onSelect(selectedEdicion, edicionName, folio);
     }
   };
 
@@ -198,6 +220,13 @@ const DestinationFolderSelector: React.FC<Props> = ({ destinationRootFolderId, o
               })}
             </div>
           )}
+        </div>
+      )}
+
+      {/* Resumen editable del folio */}
+      {selectedEdicion && (
+        <div className="mb-6">
+          <FolioFields value={folio} onChange={setFolio} template={templateFolio} warnings={folioWarnings} />
         </div>
       )}
 

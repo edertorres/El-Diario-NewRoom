@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState, useMemo } from 'react';
 import * as monaco from 'monaco-editor';
 import 'monaco-editor/min/vs/editor/editor.main.css';
 import { normalizeTag } from '../utils/tagUtils';
+import { getLimit } from '../utils/storyLimits';
 import { IDMLStory } from '../types';
 
 interface MonacoEditorProps {
@@ -142,7 +143,7 @@ export const MonacoEditor: React.FC<MonacoEditorProps> = ({
       const usedChars = countsMap[tagName] ?? countChars(blockText);
 
       const story = storiesRef.current.find((s) => normalizeTag(s.scriptLabel) === tagName);
-      const limit = limitsMap[tagName] ?? story?.initialCharCount ?? 0;
+      const limit = limitsMap[tagName] ?? getLimit(story);
       const diff = usedChars - limit;
 
       const startPos = model.getPositionAt(start);

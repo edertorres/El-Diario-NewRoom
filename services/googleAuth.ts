@@ -98,8 +98,9 @@ export interface AuthState {
   error: string | null;
 }
 
+import { getApiUrl } from './previewApi';
+
 const CLIENT_ID = import.meta.env.VITE_GOOGLE_DRIVE_CLIENT_ID || '';
-const CLIENT_SECRET = import.meta.env.VITE_GOOGLE_DRIVE_CLIENT_SECRET || '';
 // Scope completo de Drive para poder eliminar archivos existentes (no solo los creados por la app)
 const SCOPES = 'https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/spreadsheets https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile';
 
@@ -194,28 +195,17 @@ class GoogleAuthService {
   }
 
   private async exchangeCodeForTokens(code: string) {
-    if (!CLIENT_SECRET) {
-      throw new Error('VITE_GOOGLE_DRIVE_CLIENT_SECRET no configurado en .env');
-    }
-
-    const response = await fetch('https://oauth2.googleapis.com/token', {
+    // El intercambio se hace en el backend, que es quien posee el client secret
+    const response = await fetch(`${getApiUrl()}/auth/google/token`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-      },
-      body: new URLSearchParams({
-        code,
-        client_id: CLIENT_ID,
-        client_secret: CLIENT_SECRET,
-        redirect_uri: window.location.origin,
-        grant_type: 'authorization_code',
-      }),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code, redirect_uri: window.location.origin }),
     });
 
     const data = await response.json();
 
     if (!response.ok) {
-      throw new Error(data.error_description || data.error || 'Token exchange failed');
+      throw new Error(data.detail || data.error_description || data.error || 'Token exchange failed');
     }
 
     const { access_token, refresh_token, expires_in } = data;
@@ -347,20 +337,11 @@ class GoogleAuthService {
   }
 
   async refreshAccessToken(refreshToken: string): Promise<void> {
-    if (!CLIENT_SECRET) return;
-
     try {
-      const response = await fetch('https://oauth2.googleapis.com/token', {
+      const response = await fetch(`${getApiUrl()}/auth/google/refresh`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        body: new URLSearchParams({
-          client_id: CLIENT_ID,
-          client_secret: CLIENT_SECRET,
-          refresh_token: refreshToken,
-          grant_type: 'refresh_token',
-        }),
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refresh_token: refreshToken }),
       });
 
       const data = await response.json();

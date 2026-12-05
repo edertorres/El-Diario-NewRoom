@@ -45,11 +45,7 @@ env/
 
 # Project specific (temp/test files)
 *.idml
-*.sla
 *.pdf
 preview-service/temp/
 preview-service/venv/
 preview-service/.venv/
-
-# Scribus
-*.bak

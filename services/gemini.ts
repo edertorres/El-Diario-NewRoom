@@ -47,7 +47,8 @@ export const rewriteContent = async (
   label: string,
   instructions: string,
   config?: AiConfig,
-  provider: AiProvider = 'deepseek'
+  provider: AiProvider = 'deepseek',
+  targetChars?: number // capacidad real del frame (getLimit); si falta, se usa la longitud del texto
 ): Promise<string> => {
   const prompt = `
     Eres un experto editor de contenidos para documentos de InDesign.
@@ -62,7 +63,7 @@ export const rewriteContent = async (
     
     INSTRUCCIONES ESPECÍFICAS: ${instructions}
     
-    RESTRICCIÓN CRÍTICA: Mantén una extensión de caracteres similar al original (${text.length} caracteres aprox) para evitar desbordamientos del marco.
+    RESTRICCIÓN CRÍTICA: Mantén una extensión de caracteres similar al original (${targetChars && targetChars > 0 ? targetChars : text.length} caracteres aprox) para evitar desbordamientos del marco.
     Devuelve ÚNICAMENTE el texto reescrito final.
   `;
 

@@ -17,7 +17,7 @@ services:
         limits:
           memory: 256M
 
-  # Backend (Preview Service) con Scribus y Typst
+  # Backend (Preview Service) con DesignCraft
   backend:
     image: ghcr.io/edertorres/el-diario-newroom-backend:latest
     pull_policy: always
@@ -30,13 +30,15 @@ services:
     deploy:
       resources:
         limits:
-          memory: 2500M
+          memory: 1G
     volumes:
       - preview-data:/app/uploads
       - preview-output:/app/output
       - preview-logs:/app/database
     environment:
       - NODE_ENV=production
+      - GOOGLE_DRIVE_CLIENT_ID=${GOOGLE_DRIVE_CLIENT_ID}
+      - GOOGLE_DRIVE_CLIENT_SECRET=${GOOGLE_DRIVE_CLIENT_SECRET}
     restart: always
 
 volumes:

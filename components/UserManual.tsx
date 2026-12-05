@@ -158,7 +158,7 @@ export const UserManual: React.FC<UserManualProps> = ({ isOpen, onClose }) => {
               <Eye className="text-blue-600" /> Previsualización del Resultado
             </h3>
             <p className="text-gray-600">
-              Antes de exportar el archivo definitivo, puedes generar una previsualización técnica para revisar cómo queda el texto inyectado.
+              Antes de exportar el archivo definitivo, revisa tu página maquetada con el texto ya inyectado. El sistema dibuja la página real y marca cada frame que se queda corto o se desborda.
             </p>
             <div className="space-y-4">
               <div className="flex items-center gap-4 p-4 bg-blue-50 border border-blue-100 rounded-xl">
@@ -167,21 +167,33 @@ export const UserManual: React.FC<UserManualProps> = ({ isOpen, onClose }) => {
                 </div>
                 <div>
                   <h4 className="font-bold text-blue-900 text-sm">Botón "Ver preview del resultado"</h4>
-                  <p className="text-xs text-blue-700">Ubicado a la izquierda de "Validar Documento".</p>
+                  <p className="text-xs text-blue-700">Ubicado a la izquierda de "Validar Documento". Abre una ventana con la página en imagen.</p>
                 </div>
               </div>
               <div className="space-y-2">
                 <div className="flex items-center gap-2 text-sm text-gray-700">
                   <CheckCircle2 className="text-green-500" size={16} />
-                  <span>Se abre automáticamente en una <strong>pestaña nueva</strong>.</span>
+                  <span>Cada frame lleva una insignia con <strong>caracteres y palabras actuales / capacidad</strong>, por ejemplo <strong>820/1.100 car · 140/185 pal</strong>.</span>
                 </div>
                 <div className="flex items-center gap-2 text-sm text-gray-700">
                   <CheckCircle2 className="text-green-500" size={16} />
-                  <span>Resolución de <strong>150 DPI</strong> (nítido y rápido).</span>
+                  <span><strong className="text-red-600">Rojo</strong>: el texto se desborda. <strong className="text-amber-600">Ámbar</strong>: falta texto (menos del 90 % del frame). <strong className="text-green-600">Verde</strong>: correcto. <strong className="text-gray-500">Gris</strong>: frame vacío.</span>
                 </div>
                 <div className="flex items-center gap-2 text-sm text-gray-700">
                   <CheckCircle2 className="text-green-500" size={16} />
-                  <span>Permite revisar <strong>fuentes y flujos de texto</strong>.</span>
+                  <span>Pasa el cursor sobre un frame para ver cuántos caracteres sobran (<strong>+N car</strong>) o faltan.</span>
+                </div>
+                <div className="flex items-center gap-2 text-sm text-gray-700">
+                  <CheckCircle2 className="text-green-500" size={16} />
+                  <span>Los botones <strong>Marcas</strong> e <strong>Imágenes</strong> activan o quitan las marcas y las fotos cargadas; también puedes cambiar de página y hacer zoom.</span>
+                </div>
+                <div className="flex items-center gap-2 text-sm text-gray-700">
+                  <CheckCircle2 className="text-green-500" size={16} />
+                  <span>Un panel inferior resume los frames con desborde o con texto de menos, y el botón <strong>Descargar PDF</strong> guarda la página.</span>
+                </div>
+                <div className="flex items-center gap-2 text-sm text-gray-700">
+                  <CheckCircle2 className="text-green-500" size={16} />
+                  <span>La pestaña <strong>Plantilla</strong> del editor muestra la plantilla vacía con la capacidad real de cada frame y actualiza los conteos mientras escribes; <strong>Verificar con mi texto</strong> confirma el resultado exacto.</span>
                 </div>
               </div>
             </div>

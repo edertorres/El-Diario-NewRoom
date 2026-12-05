@@ -1,3 +1,5 @@
+import { getImageInfo, boundsOfAnchors, computeFillProportionally, ImageInfo } from '../utils/imageFit';
+import { applyFolio, readFolio, FolioValues } from '../utils/folio';
 import { IDMLSpread, IDMLStory, TextFrame, ImageFrame, IDMLParagraph, IDMLCharacterRange, IDMLPage, GenericFrame } from '../types';
 
 const parser = typeof DOMParser !== 'undefined' ? new DOMParser() : null;
@@ -23,11 +25,14 @@ export class IDMLEngine {
   private stories: Map<string, IDMLStory> = new Map();
   private spreads: Map<string, IDMLSpread> = new Map();
   private originalFileName: string = "document.idml";
+  private originalBuffer: ArrayBuffer | null = null;
   public styles: any = {};
   public fonts: any[] = [];
   public swatches: any[] = [];
   public pageSettings: { width: number, height: number, zeroPoint?: { x: number, y: number } } = { width: 595.275590551181, height: 841.889763779528, zeroPoint: { x: 0, y: 0 } };
   public automaticRelink: { enabled: boolean, destinationFolder?: string } = { enabled: true };
+  /** Folio (fecha/sección/nº página) a escribir en el IDML generado; null = el de la plantilla. */
+  private folio: FolioValues | null = null;
   private _parser: any = parser;
   private _serializer: any = serializer;
 
@@ -103,6 +108,7 @@ export class IDMLEngine {
     try {
       this.zip = new (window as any).JSZip();
       const buffer = await file.arrayBuffer();
+      this.originalBuffer = buffer.slice(0);
       const zipContent = await this.zip.loadAsync(buffer);
 
       this.stories.clear();
@@ -1138,6 +1144,42 @@ export class IDMLEngine {
     return this.getSerializer().serializeToString(doc);
   }
 
+  /**
+   * Tras reemplazar la imagen de un marco: recalcula ItemTransform/GraphicBounds del <Image> para
+   * "rellenar proporcionalmente" (escala uniforme, cubre el marco, centrada) y marca el marco con
+   * FrameFittingOption AutoFit. Así la foto nunca se deforma, aunque el template trajera otro recorte.
+   */
+  private applyFillProportionally(rect: Element, imageNode: Element | undefined, info: ImageInfo | null): void {
+    if (!imageNode || !info) return;
+    const anchors: Array<[number, number]> = [];
+    for (const n of Array.from(rect.getElementsByTagName("PathPointType"))) {
+      if (imageNode.contains(n)) continue;
+      const [x, y] = (n.getAttribute("Anchor") || "").split(/\s+/).map(Number);
+      if (Number.isFinite(x) && Number.isFinite(y)) anchors.push([x, y]);
+    }
+    const frame = boundsOfAnchors(anchors);
+    const fit = frame ? computeFillProportionally(frame, info) : null;
+    if (!fit) return;
+    imageNode.setAttribute("ItemTransform", fit.itemTransform.map(v => +v.toFixed(6)).join(" "));
+    imageNode.setAttribute("ActualPpi", `${+info.dpiX.toFixed(2)} ${+info.dpiY.toFixed(2)}`);
+    imageNode.setAttribute("EffectivePpi", `${+(info.dpiX / fit.scale).toFixed(2)} ${+(info.dpiY / fit.scale).toFixed(2)}`);
+    const gb = Array.from(imageNode.getElementsByTagName("GraphicBounds"))[0];
+    if (gb) {
+      gb.setAttribute("Left", "0"); gb.setAttribute("Top", "0");
+      gb.setAttribute("Right", String(+fit.graphicBounds.right.toFixed(4)));
+      gb.setAttribute("Bottom", String(+fit.graphicBounds.bottom.toFixed(4)));
+    }
+    let ff = Array.from(rect.children).find(c => this.getLocalName(c) === 'framefittingoption') as Element | undefined;
+    if (!ff) {
+      ff = rect.ownerDocument.createElement("FrameFittingOption");
+      imageNode.parentNode?.insertBefore(ff, imageNode);
+    }
+    for (const a of ["LeftCrop", "TopCrop", "RightCrop", "BottomCrop"]) ff.removeAttribute(a);
+    ff.setAttribute("AutoFit", "true");
+    ff.setAttribute("FittingOnEmptyFrame", "FillProportionally");
+    ff.setAttribute("FittingAlignment", "CenterAnchor");
+  }
+
   async updateImage(imageTag: string, file: File): Promise<void> {
     if (!this.zip) return;
     for (const spread of this.spreads.values()) {
@@ -1156,6 +1198,7 @@ export class IDMLEngine {
             const destFolder = this.automaticRelink.destinationFolder || "Links";
             const relativeBase = destFolder === "." || destFolder === "" ? "file:" : `file:${destFolder}/`;
             (linkNode as Element).setAttribute("LinkResourceURI", `${relativeBase}${file.name}`);
+            this.applyFillProportionally(rect as Element, imageNode as Element, await getImageInfo(file));
           }
         }
       }
@@ -1168,12 +1211,15 @@ export class IDMLEngine {
   async bulkUpdateImages(imageUpdates: Array<{ tag: string, file: File }>): Promise<void> {
     if (!this.zip || imageUpdates.length === 0) return;
     console.log(`[IDML Engine] Bulk update started for ${imageUpdates.length} images`);
+    const infoByName = new Map<string, ImageInfo | null>();
     const imageData = await Promise.all(imageUpdates.map(async u => {
       const extension = u.file.name.includes('.') ? u.file.name.split('.').pop() : 'jpg';
       const safeTagName = u.tag.trim().replace(/[^a-zA-Z0-9_]/g, '_').toUpperCase();
+      const name = `${safeTagName}.${extension}`;
+      infoByName.set(name, await getImageInfo(u.file));
       return {
         tag: u.tag,
-        name: `${safeTagName}.${extension}`,
+        name,
         data: await u.file.arrayBuffer()
       };
     }));
@@ -1202,6 +1248,7 @@ export class IDMLEngine {
             const destFolder = this.automaticRelink.destinationFolder || "Links";
             const relativeBase = destFolder === "." || destFolder === "" ? "file:" : `file:${destFolder}/`;
             (linkNode as Element).setAttribute("LinkResourceURI", `${relativeBase}${fileName}`);
+            this.applyFillProportionally(rect as Element, imageNode as Element, infoByName.get(fileName) ?? null);
             modified = true;
           }
         }
@@ -1217,6 +1264,17 @@ export class IDMLEngine {
 
   setAutomaticRelink(enabled: boolean, destinationFolder?: string) {
     this.automaticRelink = { enabled, destinationFolder };
+  }
+
+  setFolio(folio: FolioValues | null) {
+    this.folio = folio && (folio.date || folio.section || folio.pageNumber != null) ? folio : null;
+  }
+
+  /** Folio que trae la plantilla cargada (fecha, sección y nº de página), si lo tiene. */
+  async getTemplateFolio() {
+    if (!this.zip) return null;
+    const r = await readFolio(this.zip);
+    return r.found ? r : null;
   }
 
   async generateBlob(currentStories: IDMLStory[]): Promise<Blob> {
@@ -1256,7 +1314,64 @@ export class IDMLEngine {
         }
       }
     }
-    return await this.zip.generateAsync({ type: "blob" });
+    const blob: Blob = await this.zip.generateAsync({ type: "blob" });
+    if (!this.folio) return blob;
+    // El folio se escribe sobre una copia: this.zip conserva el de la plantilla
+    const copy = await new (window as any).JSZip().loadAsync(await blob.arrayBuffer());
+    if (await applyFolio(copy, this.folio) === 0) return blob;
+    return await copy.generateAsync({ type: "blob" });
+  }
+
+  /** IDML tal como se cargó (sin textos inyectados). */
+  getOriginalBlob(): Blob | null {
+    return this.originalBuffer ? new Blob([this.originalBuffer], { type: 'application/octet-stream' }) : null;
+  }
+
+  /**
+   * Genera un IDML para previsualizar con imágenes enlazadas SIN mutar el estado del motor:
+   * las imágenes y el reenlazado se aplican sobre una copia del zip.
+   * Devuelve el blob y los archivos de imagen con el nombre con que quedan enlazados.
+   */
+  async generatePreviewBlob(
+    currentStories: IDMLStory[],
+    imageUpdates: Array<{ tag: string, file: File }> = []
+  ): Promise<{ blob: Blob, images: Array<{ name: string, file: File }> }> {
+    const baseBlob = await this.generateBlob(currentStories);
+    if (imageUpdates.length === 0) return { blob: baseBlob, images: [] };
+
+    const copy = await new (window as any).JSZip().loadAsync(await baseBlob.arrayBuffer());
+    const images = imageUpdates.map(u => {
+      const extension = u.file.name.includes('.') ? u.file.name.split('.').pop() : 'jpg';
+      const safeTagName = u.tag.trim().replace(/[^a-zA-Z0-9_]/g, '_').toUpperCase();
+      return { tag: u.tag, name: `${safeTagName}.${extension}`, file: u.file };
+    });
+    const updateMap = new Map<string, string>();
+    for (const img of images) updateMap.set(normalizeTag(img.tag), img.name);
+    const infoByName = new Map<string, ImageInfo | null>();
+    for (const img of images) infoByName.set(img.name, await getImageInfo(img.file));
+
+    for (const spread of this.spreads.values()) {
+      if (!spread || !spread.imageFrames) continue;
+      if (!spread.imageFrames.some(f => f.scriptLabel && updateMap.has(normalizeTag(f.scriptLabel)))) continue;
+      const doc = (this.getParser() as DOMParser).parseFromString(spread.originalXml, "application/xml");
+      const allRects = Array.from(doc.getElementsByTagName("*")).filter(n => ['rectangle', 'oval', 'polygon'].includes(this.getLocalName(n as Node)));
+      let modified = false;
+      for (const rect of allRects) {
+        const tag = this.findScriptLabel(rect as Element);
+        const fileName = tag ? updateMap.get(normalizeTag(tag)) : undefined;
+        if (!fileName) continue;
+        const imageNode = Array.from((rect as Element).getElementsByTagName("*")).find(n => ['image', 'pdf', 'eps', 'importedpage'].includes(this.getLocalName(n as Node)));
+        const linkNode = imageNode ? Array.from((imageNode as Element).getElementsByTagName("*")).find(n => ['link', 'Link'].includes(this.getLocalName(n as Node))) : null;
+        if (linkNode) {
+          (linkNode as Element).setAttribute("LinkResourceURI", `file:Links/${fileName}`);
+          this.applyFillProportionally(rect as Element, imageNode as Element, infoByName.get(fileName) ?? null);
+          modified = true;
+        }
+      }
+      if (modified) copy.file(spread.id, this.getSerializer().serializeToString(doc));
+    }
+    const blob = await copy.generateAsync({ type: "blob" });
+    return { blob, images: images.map(i => ({ name: i.name, file: i.file })) };
   }
 
   async generateDownload(currentStories: IDMLStory[], customFileName?: string): Promise<void> {

@@ -24,9 +24,7 @@ services:
       - "8000:8000"
     volumes:
       - ./preview-service/app.py:/app/app.py
-      - ./preview-service/idml_to_sla.py:/app/idml_to_sla.py
-      - ./preview-service/export_sla.py:/app/export_sla.py
-      - ./preview-service/idml_to_high_fidelity_typst.py:/app/idml_to_high_fidelity_typst.py
+      - ./preview-service/designcraft_engine.py:/app/designcraft_engine.py
     env_file:
       - .env
     restart: unless-stopped

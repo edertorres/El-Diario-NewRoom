@@ -1,6 +1,0 @@
-/vendor/
-.idea
-/tests/build
-/.phpunit.result.cache
-/composer.lock
-.DS_Store
