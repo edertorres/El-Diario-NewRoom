@@ -41,6 +41,7 @@ RUN fc-cache -f
 # Código del servicio
 COPY app.py .
 COPY designcraft_engine.py .
+COPY copyfit.py .
 COPY migrate_sheets.py .
 
 EXPOSE 8000
