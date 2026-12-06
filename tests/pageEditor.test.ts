@@ -412,3 +412,20 @@ assert.equal(gapLabel({ column: 1, lines: 1 }), 'Columna 1: hueco de 1 línea');
   assert.equal(mergeGaps(undefined, next), next);
 }
 console.log('gaps OK');
+
+// --- etiquetas superpuestas: persistencia del flag (localStorage) ---
+{
+  const { getShowOverlays, setShowOverlays } = await import('../utils/typography.ts');
+  const store: Record<string, string> = {};
+  (globalThis as any).localStorage = { getItem: (k: string) => (k in store ? store[k] : null), setItem: (k: string, v: string) => { store[k] = v; } };
+  assert.equal(getShowOverlays(), true); // primera vez: visibles
+  setShowOverlays(false);
+  assert.equal(store['idml_editor_overlays'], '0');
+  assert.equal(getShowOverlays(), false);
+  setShowOverlays(true);
+  assert.equal(getShowOverlays(), true);
+  delete (globalThis as any).localStorage;
+  assert.equal(getShowOverlays(), true); // sin almacenamiento: visibles, sin lanzar
+  assert.doesNotThrow(() => setShowOverlays(false));
+}
+console.log('overlays OK');

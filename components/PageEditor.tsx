@@ -12,6 +12,7 @@ import type { AiConfig } from '../services/gemini';
 import { FramePanel, PanelCaption } from './FramePanel';
 import { OversetTextarea } from './OversetTextarea';
 import { oversetView, oversetTitle } from '../utils/overset';
+import { getShowOverlays, setShowOverlays } from '../utils/typography';
 import {
     REFRESH_DEBOUNCE_MS, RefreshCoordinator, classifyCount, isLeyendaLabel, isEditableFrame, isEditableLabel, sanitizePlainText, textsDiffer, textsForFrames,
     CountState, PpiLevel, effectivePpi, classifyPpi, imageForLabel, imagesSignature, isImageRendered, isEstimated, toDisplayText, fromDisplayText,
@@ -141,6 +142,7 @@ const PhotoBox = memo<{
             style={cardStyleFor(r.bounds, pageW, pageH)}
             data-frame-box
             data-box-key={`photo:${normalizeTag(r.label)}`}
+            data-hl={hover || isSel || dropping ? '' : undefined}
             className={`absolute z-[5] pointer-events-none overflow-hidden border-2 border-dashed transition-colors
                 ${active ? 'ring-4 ring-indigo-500 ring-offset-1' : ''}
                 ${isSel ? 'outline outline-2 outline-indigo-600' : ''}
@@ -150,12 +152,13 @@ const PhotoBox = memo<{
                 <img src={photo.preview} alt="" draggable={false} className="absolute inset-0 w-full h-full object-cover" />
             )}
             {!photo && (
-                <span className="absolute left-1 bottom-1 flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/85 text-[10px] font-bold text-indigo-700">
+                <span data-ov className="absolute left-1 bottom-1 flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/85 text-[10px] font-bold text-indigo-700">
                     <ImagePlus size={11} /> suelta o elige foto
                 </span>
             )}
             {photo && ppi != null && (
                 <span
+                    data-ov
                     className={`absolute left-1 bottom-1 px-1.5 py-0.5 rounded text-[10px] leading-none font-bold shadow ${PPI_STYLE[classifyPpi(ppi)]}`}
                     title={`Resolución efectiva con relleno proporcional: ${Math.round(ppi)} ppp (${px!.w}×${px!.h} px)`}
                 >
@@ -170,7 +173,7 @@ const PhotoTop = memo<{
     r: { label: string; frameId: number; bounds: [number, number, number, number] };
     pageW: number; pageH: number; photo?: UploadedImage; isSel: boolean; h: BoxHandlers;
 }>(({ r, pageW, pageH, photo, isSel, h }) => (
-    <div style={cardStyleFor(r.bounds, pageW, pageH)} className="absolute z-40 pointer-events-none">
+    <div style={cardStyleFor(r.bounds, pageW, pageH)} data-ov data-hl={isSel ? '' : undefined} className="absolute z-40 pointer-events-none">
         <div className="absolute left-1 top-1 flex flex-wrap gap-1 max-w-[calc(100%-2rem)]">
             <button type="button" data-focus-key={`photo:${normalizeTag(r.label)}`}
                 onClick={() => h.selectItem('photo', r.label)}
@@ -210,11 +213,12 @@ const ContinuationBox = memo<{ r: RectView; pageW: number; pageH: number; target
             style={cardStyleFor(r.bounds, pageW, pageH)}
             data-frame-box
             data-box-key={`text:${normalizeTag(r.frame.label)}:cont`}
+            data-hl={hover || isSel ? '' : undefined}
             className={`absolute z-10 pointer-events-none border border-dashed flex items-center justify-center text-[10px] font-bold text-gray-600
                 ${hover || isSel ? 'border-indigo-500 bg-indigo-500/10' : 'border-gray-400 bg-gray-400/10'}`}
         >
-            <CornerDownRight size={12} className="mr-1" />
-            <span title={`Continuación de ${r.frame.label}: se edita en la página ${targetPage != null ? targetPage + 1 : '?'}`}>{r.frame.label} · pág. {targetPage != null ? targetPage + 1 : '?'}</span>
+            <CornerDownRight data-ov size={12} className="mr-1" />
+            <span data-ov title={`Continuación de ${r.frame.label}: se edita en la página ${targetPage != null ? targetPage + 1 : '?'}`}>{r.frame.label} · pág. {targetPage != null ? targetPage + 1 : '?'}</span>
         </div>
     ),
 );
@@ -237,6 +241,7 @@ const TextBox = memo<{
         <div
             data-frame-box
             data-box-key={key}
+            data-hl={hover || isSel ? '' : undefined}
             style={cardStyleFor(r.bounds, pageW, pageH)}
             className={`absolute pointer-events-none border ${isSel ? 'z-20 border-2 border-solid shadow-lg' : 'z-10 border-dashed'} ${style2.border}
                 ${hover && !isSel ? 'bg-indigo-500/10 outline outline-2 outline-indigo-400' : ''}
@@ -274,10 +279,11 @@ const TextBox = memo<{
                 <div className="w-full h-full p-1 leading-snug font-sans overflow-hidden whitespace-pre-wrap bg-amber-50/80 text-gray-900" style={{ fontSize: `${fontPx}px` }}>{toDisplayText(text)}</div>
             ) : !text && placeholder ? (
                 // Guía de la plantilla: gris claro e itálica; no es contenido (no está en la imagen ni se envía ni se cuenta)
-                <div data-testid="frame-placeholder" className="w-full h-full p-1 leading-snug font-sans overflow-hidden whitespace-pre-wrap bg-white/70 text-gray-400 italic select-none" style={{ fontSize: `${fontPx}px` }}>{placeholder}</div>
+                <div data-testid="frame-placeholder" data-ov className="w-full h-full p-1 leading-snug font-sans overflow-hidden whitespace-pre-wrap bg-white/70 text-gray-400 italic select-none" style={{ fontSize: `${fontPx}px` }}>{placeholder}</div>
             ) : null}
             <button
                 type="button"
+                data-ov
                 data-focus-key={key}
                 onFocus={() => h.setHover(key)}
                 onBlur={() => h.clearHover(key)}
@@ -315,7 +321,7 @@ const OversetMark = memo<{ r: RectView; store: DraftStore; pageW: number; pageH:
         if (!ov) return null;
         const title = oversetTitle(ov);
         return (
-            <div style={cardStyleFor(r.bounds, pageW, pageH)} className="absolute z-40 pointer-events-none">
+            <div style={cardStyleFor(r.bounds, pageW, pageH)} data-ov className="absolute z-40 pointer-events-none">
                 <button type="button" data-testid="overset-mark" data-overset-label={f.label}
                     onClick={() => h.selectItem('text', f.label)}
                     onMouseDown={e => e.preventDefault()}
@@ -337,6 +343,13 @@ const TextTop = memo<{ r: RectView; pageW: number; pageH: number; h: BoxHandlers
         </button>
     </div>
 ));
+
+/** Con "Etiquetas" apagado la página queda limpia: solo el marco en hover/seleccionado (data-hl) conserva contorno y botones. Se oculta con opacidad (siguen siendo enfocables con teclado). */
+const OVERLAYS_OFF_CSS = `
+[data-overlays="off"] [data-ov]:not([data-hl]):not(:focus-within):not(:focus-visible) { opacity: 0 !important; }
+[data-overlays="off"] [data-ov]:not([data-hl]), [data-overlays="off"] [data-ov]:not([data-hl]) * { pointer-events: none !important; }
+[data-overlays="off"] [data-frame-box]:not([data-hl]) { border-color: transparent !important; background-color: transparent !important; box-shadow: none !important; }
+`;
 
 const PageImage = memo<{ src: string; alt: string; stale: boolean }>(({ src, alt, stale }) => (
     <img
@@ -431,7 +444,8 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
 }, ref) {
     const [pageIdx, setPageIdx] = useState(0);
     const [zoom, setZoom] = useState(1);
-    const [marks, setMarks] = useState(false);
+    const [overlays, setOverlays] = useState(getShowOverlays);
+    const toggleOverlays = useCallback(() => setOverlays(v => { setShowOverlays(!v); return !v; }), []);
     const [refreshing, setRefreshing] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [canvasWidth, setCanvasWidth] = useState(0);
@@ -509,8 +523,6 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
     renderedSigRef.current = renderedImagesSig;
     const renderedTextsRef = useRef(renderedTexts);
     renderedTextsRef.current = renderedTexts;
-    const marksRef = useRef(marks);
-    marksRef.current = marks;
     const imagesSig = imagesSignature(images);
 
     // Propagación agrupada al padre (historias + texto por lote) y refresco con debounce
@@ -571,7 +583,7 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
         const { id, signal } = coord.begin();
         const sent = currentTexts();
         const sentSig = imagesSignature(imagesRef.current);
-        const render = { pdf: false, marks: marksRef.current, pages: [pageIndexRef.current], scale: scaleRef.current, format: 'webp' as const };
+        const render = { pdf: false, marks: false, pages: [pageIndexRef.current], scale: scaleRef.current, format: 'webp' as const };
         lastReq.current = sent;
         setRefreshing(true);
         setError(null);
@@ -611,16 +623,16 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
         refresh();
     }, [imagesSig, refresh]);
 
-    // Navegar a una página desactualizada (o activar Marcas, o más zoom) la renderiza en ese momento
+    // Navegar a una página desactualizada (o más zoom) la renderiza en ese momento
     const autoKey = useRef('');
     useEffect(() => {
         if (!page) return;
-        if (!pageNeedsRender(imgsRef.current[page.index], verRef.current, marks, wantedScale)) return;
-        const key = `${page.index}|${marks}|${verRef.current}|${wantedScale}`;
+        if (!pageNeedsRender(imgsRef.current[page.index], verRef.current, false, wantedScale)) return;
+        const key = `${page.index}|${verRef.current}|${wantedScale}`;
         if (autoKey.current === key) return; // una sola vez por combinación: sin bucles si el backend no devuelve lo pedido
         autoKey.current = key;
         refreshRef.current();
-    }, [analysis, page?.index, marks, wantedScale]); // eslint-disable-line react-hooks/exhaustive-deps
+    }, [analysis, page?.index, wantedScale]); // eslint-disable-line react-hooks/exhaustive-deps
 
     // Al salir del editor no se pierde texto: se entrega lo pendiente y se cancela lo que esté en vuelo
     useEffect(() => () => { refreshTimer.cancel(); sync.flush(); coord.cancel(); }, [coord, refreshTimer, sync]);
@@ -973,7 +985,7 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
 
     const rec = imgsRef.current[page.index];
     const pageStale = !!rec && rec.ver < verRef.current;
-    const imgPath = rec ? (marks ? (rec.png || rec.clean) : (rec.clean || rec.png)) : '';
+    const imgPath = rec ? (rec.clean || rec.png) : '';
     const panelLabelKey = panel ? normalizeTag(panel.label) : null;
 
     return (
@@ -1021,10 +1033,10 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
                     )}
                     <RefreshControls store={store} computePending={computePending} refreshing={refreshing} error={error} pageStale={pageStale}
                         onRefresh={refresh} renderedTexts={renderedTexts} renderedImagesSig={renderedImagesSig} imagesSig={imagesSig} />
-                    <button onClick={() => setMarks(m => !m)}
-                        className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all ${marks ? 'bg-indigo-50 text-indigo-600' : 'text-gray-400 hover:text-gray-600'}`}
-                        title="Mostrar las marcas de desborde/faltante dibujadas en la página">
-                        {marks ? <Eye size={14} /> : <EyeOff size={14} />} Marcas
+                    <button onClick={toggleOverlays} aria-pressed={overlays} data-testid="toggle-overlays"
+                        className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all ${overlays ? 'bg-indigo-50 text-indigo-600' : 'text-gray-400 hover:text-gray-600'}`}
+                        title="Mostrar u ocultar etiquetas, bordes y avisos de los marcos">
+                        {overlays ? <Eye size={14} /> : <EyeOff size={14} />} Etiquetas
                     </button>
                     <div className="flex items-center gap-1">
                         <button onClick={() => setZoom(z => Math.max(0.4, +(z - 0.2).toFixed(1)))} className="p-1.5 rounded-lg text-gray-600 hover:bg-gray-100" title="Alejar"><ZoomOut size={16} /></button>
@@ -1050,12 +1062,14 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
             <div className="flex-1 min-w-0 overflow-auto bg-gray-100 p-6 pb-12">
                 <div
                     ref={canvasRef}
+                    data-overlays={overlays ? 'on' : 'off'}
                     onDragOver={onCanvasDragOver}
                     onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropKey(null); }}
                     onDrop={onCanvasDrop}
                     className="relative mx-auto bg-white shadow-xl"
                     style={{ width: `${zoom * 100}%`, maxWidth: `${page.width * 2 * zoom}px`, aspectRatio: `${page.width} / ${page.height}` }}
                 >
+                    <style>{OVERLAYS_OFF_CSS}</style>
                     {imgPath ? (
                         <PageImage src={assetUrl(imgPath)} alt={`Página ${page.index + 1}`} stale={pageStale} />
                     ) : (

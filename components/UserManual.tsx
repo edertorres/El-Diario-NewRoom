@@ -191,6 +191,10 @@ export const UserManual: React.FC<UserManualProps> = ({ isOpen, onClose }) => {
                 </div>
                 <div className="flex items-center gap-2 text-sm text-gray-700">
                   <CheckCircle2 className="text-green-500" size={16} />
+                  <span>En <strong>Escribir en la página</strong>, el botón <strong>Etiquetas</strong> (ojo) muestra u oculta las etiquetas, los bordes y los avisos de los marcos para ver la página limpia, como saldrá impresa. Con las etiquetas ocultas, el marco bajo el cursor o seleccionado sigue resaltándose y se puede editar igual. El programa recuerda tu última elección.</span>
+                </div>
+                <div className="flex items-center gap-2 text-sm text-gray-700">
+                  <CheckCircle2 className="text-green-500" size={16} />
                   <span>Un panel inferior resume los frames con desborde o con texto de menos, y el botón <strong>Descargar PDF</strong> guarda la página.</span>
                 </div>
                 <div className="flex items-center gap-2 text-sm text-gray-700">

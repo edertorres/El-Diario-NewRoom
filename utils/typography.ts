@@ -12,3 +12,14 @@ export const getAvoidRunts = (): boolean => {
 export const setAvoidRunts = (on: boolean): void => {
     try { globalThis.localStorage?.setItem(KEY_RUNTS, on ? '1' : '0'); } catch { /* sin almacenamiento */ }
 };
+
+/** Etiquetas, bordes y avisos superpuestos del editor "Escribir en la página": visibles por defecto; se recuerda la última elección. */
+const KEY_OVERLAYS = 'idml_editor_overlays';
+
+export const getShowOverlays = (): boolean => {
+    try { return globalThis.localStorage?.getItem(KEY_OVERLAYS) !== '0'; } catch { return true; }
+};
+
+export const setShowOverlays = (on: boolean): void => {
+    try { globalThis.localStorage?.setItem(KEY_OVERLAYS, on ? '1' : '0'); } catch { /* sin almacenamiento */ }
+};
