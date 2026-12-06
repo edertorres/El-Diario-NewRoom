@@ -29,7 +29,7 @@ export interface PanelCaption extends PhotoCaption {
 
 export interface FitState {
     busy: boolean;
-    /** Hay un cuadre vigente para el texto actual. */
+    /** Hay un ajuste vigente para el texto actual. */
     hasFit: boolean;
     canRun: boolean;
     /** Resultado de la última pulsación y si fue bueno (verde) o no (ámbar). */
@@ -62,7 +62,7 @@ interface FramePanelProps {
     intertitleRule?: IntertitleRule | null;
     /** Huecos al pie de columna del marco (lo calcula el backend). */
     gaps?: Array<{ column: number; lines: number; frameId: number }>;
-    /** "Cuadrar" (microajuste de tracking por párrafo): solo en historias de cuerpo de varias columnas o enlazadas. */
+    /** "Ajustar" (microajuste de tracking por párrafo): solo en historias de cuerpo de varias columnas o enlazadas. */
     fit?: FitState;
     /** Fotos */
     photo?: UploadedImage;
@@ -192,12 +192,12 @@ const FitBox: React.FC<{ fit: FitState }> = ({ fit }) => (
             <button type="button" onClick={fit.onFit} disabled={fit.busy || !fit.canRun} data-testid="fit-run"
                 className="px-3 py-2 rounded-lg text-xs font-bold flex items-center gap-1.5 bg-gray-800 text-white hover:bg-gray-900 disabled:opacity-40 transition-all active:scale-95"
                 title="Microajusta el tracking (±0,01 em como máximo, sin IA y sin cambiar el texto ni el cuerpo) de los párrafos que haga falta para quitar huecos al pie de columna y reducir el texto sobrante">
-                {fit.busy ? <Loader2 size={14} className="animate-spin" /> : <AlignJustify size={14} />} Cuadrar
+                {fit.busy ? <Loader2 size={14} className="animate-spin" /> : <AlignJustify size={14} />} Ajustar
             </button>
             {fit.hasFit && (
                 <button type="button" onClick={fit.onUndo} disabled={fit.busy} data-testid="fit-undo"
                     className="px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1 bg-white border border-gray-300 text-gray-700 hover:bg-gray-50 disabled:opacity-40">
-                    <Undo2 size={13} /> Deshacer cuadre
+                    <Undo2 size={13} /> Deshacer ajuste
                 </button>
             )}
         </div>
@@ -205,7 +205,7 @@ const FitBox: React.FC<{ fit: FitState }> = ({ fit }) => (
         {!fit.busy && fit.message && (
             <p className={`text-xs font-bold ${fit.ok ? 'text-green-700' : 'text-amber-800'}`} role="status" data-testid="fit-message">{fit.message}</p>
         )}
-        {!fit.busy && !fit.message && fit.hasFit && <p className="text-xs font-bold text-green-700" role="status">Cuadre aplicado al texto actual.</p>}
+        {!fit.busy && !fit.message && fit.hasFit && <p className="text-xs font-bold text-green-700" role="status">Ajuste aplicado al texto actual.</p>}
     </div>
 );
 
@@ -265,8 +265,8 @@ const AiAdjust: React.FC<{
             <div className="flex items-center justify-between gap-2">
                 <button type="button" onClick={run} disabled={!canRun}
                     className="px-3 py-2 rounded-lg text-xs font-bold flex items-center gap-1.5 bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-40 transition-all active:scale-95"
-                    title={plan.action === 'shorten' || plan.action === 'lengthen' ? `${verb} el texto a ~${plan.target} caracteres con IA` : plan.message}>
-                    {busy ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />} Ajustar a la medida
+                    title={plan.action === 'shorten' || plan.action === 'lengthen' ? `Reescribir con IA: ${verb.toLowerCase()} el texto a ~${plan.target} caracteres` : plan.message}>
+                    {busy ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />} Reescribir con IA
                 </button>
                 <span className="text-[11px] text-gray-500 text-right">
                     {plan.action === 'shorten' || plan.action === 'lengthen' ? `${verb} a ~${fmt(plan.target!)} car` : ''}

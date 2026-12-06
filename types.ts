@@ -150,7 +150,7 @@ export interface FrameAnalysis {
   label: string;
   storyId: number;
   frameIds: number[];
-  /** Columnas de todos los marcos de la historia ("Cuadrar" solo aplica con 2 o más). Ausente en backends antiguos. */
+  /** Columnas de todos los marcos de la historia ("Ajustar" solo aplica con 2 o más). Ausente en backends antiguos. */
   columns?: number;
   page: number | null;
   bounds: [number, number, number, number] | null;
@@ -171,6 +171,8 @@ export interface FrameAnalysis {
   gaps?: FrameGap[];
   /** Páginas (0-based) cuyo PDF se midió en el último análisis. */
   gapPages?: number[];
+  /** Líneas libres al pie de la última columna de la historia (el texto cabe pero no llega al pie); null si no se midió. */
+  emptyLast?: number | null;
 }
 
 export interface FrameGap {

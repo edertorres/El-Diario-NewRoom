@@ -1,5 +1,6 @@
 
 import { googleAuth } from '../googleAuth';
+import { fetchWithNetworkError, googleApiMessage } from '../networkError';
 import { StorageFile, StorageFolder, StorageProvider } from './types';
 
 export class GoogleDriveProvider implements StorageProvider {
@@ -25,14 +26,14 @@ export class GoogleDriveProvider implements StorageProvider {
 
   private async request(url: string, options: RequestInit = {}): Promise<any> {
     const token = this.getAccessToken();
-    const response = await fetch(url, {
+    const response = await fetchWithNetworkError(url, {
       ...options,
       headers: {
         ...options.headers,
         'Authorization': `Bearer ${token}`,
         'Content-Type': 'application/json',
       },
-    });
+    }, googleApiMessage);
 
     if (!response.ok) {
       const error = await response.json().catch(() => ({ error: { message: response.statusText } }));

@@ -60,6 +60,12 @@ const TemplateGallery: React.FC<Props> = ({ templatesFolderId, onTemplateSelect,
     try {
       const result = await validateFolderAccess(templatesFolderId);
       if (!result.success) {
+        if (result.network) {
+          // Fallo de red/CORS/bloqueo: la carpeta no tiene la culpa
+          setError(result.error || 'No se pudo conectar con el servicio de almacenamiento.');
+          setLoadingCategories(false);
+          return;
+        }
         const providerName = storageManager.activeProvider.name;
         const envVar = storageManager.activeProvider.id === 'google-drive'
           ? 'VITE_DRIVE_TEMPLATES_FOLDER_ID'

@@ -1,4 +1,4 @@
-"""Cuadrar (copyfit): microajuste de tracking por párrafo. Usa DesignCraft real con tests/fixtures/copyfit.idml
+"""Ajustar (copyfit): microajuste de tracking por párrafo. Usa DesignCraft real con tests/fixtures/copyfit.idml
 (TEXTO1 = Story_u10, 1 marco de 1 columna + 1 de 3, con sobrante; TEXTO2 = Story_u11, 1 marco de 3 columnas con un hueco)."""
 import os
 import shutil
@@ -82,7 +82,7 @@ def test_texto2_sin_huecos(job):
     r = _fit(job, T2, max_delta=20)
     assert r["before"]["holes"] >= 1
     assert r["applied"] and r["after"]["holes"] == 0 and r["status"] == "fitted"
-    assert "Cuadrado: 0 huecos" in r["message"]
+    assert "Ajustado: 0 huecos" in r["message"]
     assert all(abs(v - (-15)) <= 20 for v in r["tracking"].values())  # tope del rango
     assert r["seconds"] < 15
 
@@ -98,7 +98,7 @@ def test_texto1_sin_huecos_y_menos_sobrante(job):
 
 @needs_cli
 def test_si_no_mejora_no_cambia_nada(job):
-    # rango 0: no hay margen; y un texto ya cuadrado (el resultado de aplicar el ajuste) no se toca
+    # rango 0: no hay margen; y un texto ya ajustado (el resultado de aplicar el ajuste) no se toca
     r0 = _fit(job, T2, max_delta=0)
     assert not r0["applied"] and r0["tracking"] == {} and r0["after"] == r0["before"]
     fitted = _fit(job, T2, max_delta=20)
@@ -108,13 +108,67 @@ def test_si_no_mejora_no_cambia_nada(job):
 
 
 @needs_cli
-def test_historia_de_una_columna_se_omite(job):
+def test_historia_de_una_columna_ya_no_se_omite(job):
+    # Ajustar es por marco: también las historias de una columna se miden (aquí Story_u4 no es de cuerpo y no necesita nada)
     d, idml, state, xmls = job
     with zipfile.ZipFile(idml) as z:
         one = "Stories/Story_u4.xml"
         xml = z.read(one).decode()
     r = copyfit.run(idml, state, {one: xml}, [one], None, 3, d)["results"][one]
-    assert r["status"] == "skip" and not r["applied"]
+    assert r["status"] != "skip" and not r["applied"]
+
+
+# ---------- por defecto (falta texto): se abre tracking para llegar al pie de la última columna ----------
+def _truncate(xml, idx, n):
+    """Deja solo los primeros n caracteres del primer <Content> del párrafo idx."""
+    import re
+    p = copyfit.parse_paragraphs(xml)[idx]
+    body = xml[p.start:p.end]
+    c = re.search(r"<Content>(.*?)</Content>", body, re.S)
+    return xml[:p.start] + body[:c.start(1)] + c.group(1)[:n] + body[c.end(1):] + xml[p.end:]
+
+
+def _fit_variant(job, xml_t1, max_delta=None):
+    """copyfit.run sobre una variante de TEXTO1 (el IDML base lleva ya ese XML)."""
+    d, idml, state, base = job
+    v = d / "variant.idml"
+    shutil.copy(idml, v)
+    eng.patch_idml_stories(v, v, {T1: xml_t1})
+    return copyfit.run(v, state, {T1: xml_t1}, [T1], max_delta, 3, d)["results"][T1]
+
+
+@needs_cli
+def test_por_defecto_llega_al_pie_con_tracking_abierto(job):
+    # texto que cabe justo (párrafo 5 recortado) con el párrafo 9 apretado a -30: quedan 2 líneas libres al pie de la última
+    # columna; abrir el tracking de ese párrafo (+10, el tope por defecto) las recupera sin crear huecos ni sobrante
+    xml = copyfit.apply_tracking(_truncate(job[3][T1], 5, 190), {9: -30})
+    r = _fit_variant(job, xml)
+    b, a = r["before"], r["after"]
+    assert b["holes"] == 0 and b["overset"] == 0 and b["emptyLast"] == 2
+    assert r["applied"] and r["status"] == "fitted" and a["emptyLast"] == 0 and a["holes"] == 0 and a["overset"] == 0
+    assert r["tracking"] == {"9": -20.0}  # un solo párrafo, +10 (se abre; nunca se aprieta por defecto)
+    assert r["seconds"] < 10
+    assert "faltan" not in r["message"]
+
+
+@needs_cli
+def test_por_defecto_no_alcanza_y_avisa_de_lo_que_faltan(job):
+    # muy poco texto: ni abriendo el tracking llega al pie -> no cambia nada y avisa
+    r = _fit_variant(job, _truncate(job[3][T1], 5, 75))
+    assert r["before"]["holes"] == 0 and r["before"]["overset"] == 0 and r["before"]["emptyLast"] == 3
+    assert not r["applied"] and r["tracking"] == {} and r["status"] == "none"
+    assert r["message"] == "faltan ~3 líneas: añade texto."
+
+
+@needs_cli
+def test_por_defecto_aplica_lo_que_mejore_y_avisa(job):
+    # algo mejora (4 -> 3 líneas libres) pero no llega: se aplica y se avisa de lo que aún falta
+    r = _fit_variant(job, _truncate(job[3][T1], 5, 40))
+    assert r["before"]["emptyLast"] == 4 and r["before"]["holes"] == 0
+    assert r["applied"] and r["status"] == "short" and r["after"]["emptyLast"] < r["before"]["emptyLast"]
+    assert r["after"]["holes"] == 0 and r["after"]["overset"] == 0
+    assert "faltan ~" in r["message"] and "añade texto" in r["message"]
+    assert len(r["tracking"]) <= copyfit.MAX_PARAS and all(abs(v - (-15)) <= 10 for v in r["tracking"].values())
 
 
 @needs_cli

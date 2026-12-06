@@ -1,12 +1,15 @@
-"""Cuadrar: microajuste automático del tracking por párrafo (sin LLM) para quitar huecos al pie de columna y
-reducir el texto sobrante de una historia de cuerpo multicolumna o enlazada.
+"""Ajustar: microajuste automático del tracking por párrafo (sin LLM) de una historia de cuerpo (de una o varias
+columnas, o enlazada), en los dos sentidos: por exceso (aprieta para quitar huecos al pie de columna y reducir el texto
+sobrante) y por defecto (abre para que el texto llegue AL PIE de la última columna, con todas las columnas parejas).
 
 Cómo funciona: cada variante modifica `Tracking` en los CharacterStyleRange de unos pocos párrafos de cuerpo, se
 compone con DesignCraft (`story.get` + export PDF de las páginas de la historia en UNA invocación), se mide el PDF
 (`pdftotext -bbox-layout`: líneas por columna, espaciado entre palabras, última línea de cada párrafo) y se puntúa.
 La búsqueda es voraz: en cada ronda se prueban los párrafos candidatos (de menor a mayor delta, parando en el primer
 delta que cambia el número de líneas), con varias variantes en paralelo, y si ninguno mejora solo, parejas
-(uno se abre, otro se aprieta). Solo se devuelve un ajuste si MEJORA; si no, no se cambia nada.
+(uno se abre, otro se aprieta). Solo se devuelve un ajuste si MEJORA (menos huecos, menos sobrante o menos vacío al pie de la última columna, sin
+empeorar huecos ni sobrante); si no, no se cambia nada. Si no se alcanza el objetivo dentro de la tolerancia se aplica lo
+que mejore y se avisa de lo que falta ("sobran ~N líneas: corta texto" / "faltan ~N líneas: añade texto").
 
 Rango: ±`DEFAULT_RANGE` milésimas de em respecto al tracking efectivo del párrafo (override o estilo), ampliable por
 plantilla (etiqueta de documento `CUADRAR_TRACKING` en designmap.xml, ver `template_range`) o por petición, con tope
@@ -45,7 +48,11 @@ W_ADJ = 0.5             # por milésima de em de ajuste
 W_PARA = 3.0            # por párrafo tocado
 LOOSE_RATIO = 1.35      # línea justificada "abierta": espacio entre palabras > 1,35 × la mediana
 LOOSE_MIN_PT = 0.8      # y al menos 0,8 pt más que la mediana
+W_EMPTY = 30.0          # por línea libre al pie de la ÚLTIMA columna (texto corto): menos que un hueco (W_HOLE)
 MIN_GAIN = 1.0
+MAX_PARAS = 3           # como mucho este número de párrafos tocados (mínimo cambio)
+OPEN_MIN_FILL = 0.55    # por defecto solo se abren los párrafos cuya última línea ya está bastante llena
+OPEN_MAX_CANDS = 6
 
 
 # --------------------------------------------------------------------------- #
@@ -220,7 +227,8 @@ class Metrics(dict):
     """holes, overset, overLines, lines, emptyLast, loose, runts, sig, lastFill (por índice de párrafo)."""
 
     def penalty(self) -> float:
-        return W_OVERSET * self["overset"] + W_HOLE * self["holes"] + self["loose"] + self["runts"]
+        return (W_OVERSET * self["overset"] + W_HOLE * self["holes"] + W_EMPTY * self["emptyLast"]
+                + self["loose"] + self["runts"])
 
 
 def measure_columns(cols: List[dict], sid: int, overset: int, length: int) -> Metrics:
@@ -265,6 +273,11 @@ def measure_columns(cols: List[dict], sid: int, overset: int, length: int) -> Me
         lc = scols[used[-1]]
         gap = lc["rect"][3] - max(l[3] for l in lc["lines"])
         empty_last = int(gap / pitch + 0.1) if gap >= pitch * 0.9 else 0
+        # columnas finales sin una sola línea (el texto acaba antes de ellas): todas sus líneas faltan
+        for c in scols[used[-1] + 1:]:
+            h = c["rect"][3] - c["rect"][1]
+            if h >= pitch * 0.9:
+                empty_last += int(h / pitch + 0.1)
     visible = max(1, length - overset)
     cpl = visible / max(1, lines_total)
     return Metrics(holes=holes, overset=overset, overLines=(-(-overset // max(1, int(cpl))) if overset else 0),
@@ -385,13 +398,18 @@ def fit_story(ctx: _Ctx, max_delta: int, deadline: float, pool: ThreadPoolExecut
             res["applied"] = True
         return res
 
-    if base_m["holes"] == 0 and base_m["overset"] == 0:
-        return finish("ok", "Ya está cuadrado: sin huecos ni texto sobrante.")
+    if base_m["holes"] == 0 and base_m["overset"] == 0 and base_m["emptyLast"] == 0:
+        return finish("ok", "Ya está ajustado: sin huecos ni texto sobrante, y el texto llega al pie.")
     if not cand:
         return finish("none", _cut_msg(base_m) or "No hay párrafos de cuerpo que se puedan ajustar.")
     if max_delta < STEP:
         return finish("none", "El rango de tracking es demasiado pequeño.")
     fills = last_line_fill(base_cols, ctx.dc_id, paras, cand)
+    # Solo falta texto (sin huecos ni sobrante): se abre tracking hasta llegar al pie de la última columna
+    warn_short = base_m["holes"] == 0 and base_m["overset"] == 0   # el aviso "faltan" solo si ese era el problema
+    ranked_open = sorted((i for i in cand if fills.get(i, 1.0) >= OPEN_MIN_FILL), key=lambda i: -fills.get(i, 0.5))
+    open_cands = ranked_open[:OPEN_MAX_CANDS]
+    under = warn_short   # se recalcula en cada ronda
     steps = list(range(STEP, max_delta + 1, STEP))
     cur: Dict[int, float] = {}          # índice -> delta aplicado
     cur_m, cur_s = base_m, _score(base_m, {})
@@ -402,8 +420,12 @@ def fit_story(ctx: _Ctx, max_delta: int, deadline: float, pool: ThreadPoolExecut
     def allowed(m: Metrics) -> bool:
         """Nunca peor que el original en huecos ni sobrante, y MEJOR que el paso actual en alguno de los dos (los
         arreglos solo estéticos -espacios abiertos, líneas sueltas- no justifican tocar el tracking)."""
-        return (m["holes"] <= base_m["holes"] and m["overset"] <= base_m["overset"]
-                and (m["holes"] < cur_m["holes"] or m["overset"] < cur_m["overset"]))
+        if m["holes"] > base_m["holes"] or m["overset"] > base_m["overset"]:
+            return False
+        if m["holes"] < cur_m["holes"] or m["overset"] < cur_m["overset"]:
+            return True
+        # menos vacío al pie de la última columna, sin crear huecos ni sobrante respecto al paso actual
+        return m["emptyLast"] < cur_m["emptyLast"] and m["holes"] <= cur_m["holes"] and m["overset"] <= cur_m["overset"]
 
     def run_task(task: List[Dict[int, float]]):
         """Variantes de menor a mayor delta; para en la primera que cambia el número de líneas."""
@@ -418,6 +440,8 @@ def fit_story(ctx: _Ctx, max_delta: int, deadline: float, pool: ThreadPoolExecut
         return out
 
     def directions(i: int, stage: int) -> List[int]:
+        if under:
+            return [1] if stage == 0 else []
         f = fills.get(i)
         pref = 0 if f is None else (1 if f >= 0.5 else -1)
         if stage == 0:
@@ -425,19 +449,32 @@ def fit_story(ctx: _Ctx, max_delta: int, deadline: float, pool: ThreadPoolExecut
         return [-pref] if pref else []
 
     for _ in range(MAX_ROUNDS):
-        if cur_m["holes"] == 0 and cur_m["overset"] == 0:
+        if cur_m["holes"] == 0 and cur_m["overset"] == 0 and cur_m["emptyLast"] == 0:
             break
+        under = cur_m["holes"] == 0 and cur_m["overset"] == 0
         best: Optional[Tuple[float, Dict[int, float], Metrics]] = None
         for stage in (0, 1, 2):
             tasks: List[List[Dict[int, float]]] = []
+            room = len({i for i, d in cur.items() if d})  # párrafos ya tocados
             if stage < 2:
-                for i in cand:
+                for i in (open_cands if under else cand):
+                    if i not in cur and room >= MAX_PARAS:
+                        continue
                     for sgn in directions(i, stage):
                         tasks.append([{**cur, i: sgn * s} for s in steps])
+            elif under:  # parejas que se abren a la vez
+                ranked = list(open_cands)[:4]
+                pairs = [((ranked[a], 1), (ranked[b], 1)) for a in range(len(ranked)) for b in range(a + 1, len(ranked))]
+                for (ia, sa), (ib, sb) in pairs:
+                    if len({*cur, ia, ib}) > MAX_PARAS:
+                        continue
+                    tasks.append([{**cur, ia: sa * s, ib: sb * s} for s in steps])
             else:  # parejas (una se abre, otra se aprieta)
                 ranked = sorted(cand, key=lambda i: -abs(fills.get(i, 0.5) - 0.5))[:5]
                 for a in range(len(ranked)):
                     for b in range(a + 1, len(ranked)):
+                        if len({*cur, ranked[a], ranked[b]}) > MAX_PARAS:
+                            continue
                         for sa, sb in ((1, -1), (-1, 1)):
                             tasks.append([{**cur, ranked[a]: sa * s, ranked[b]: sb * s} for s in steps])
             if time.time() > deadline:
@@ -456,9 +493,9 @@ def fit_story(ctx: _Ctx, max_delta: int, deadline: float, pool: ThreadPoolExecut
         cur_s, cur, cur_m = best[0], best[1], best[2]
     tr = abs_tr(cur)
     if not tr:
-        return finish("none", (_cut_msg(base_m) or "No se pudo cuadrar con microajustes de tracking."))
-    msg = _result_msg(cur_m, len(tr))
-    return finish("fitted" if not cur_m["overset"] else "cut", msg, cur_m, tr)
+        return finish("none", (_cut_msg(base_m) or "No se pudo ajustar con microajustes de tracking."))
+    status = "cut" if cur_m["overset"] else ("short" if warn_short and cur_m["emptyLast"] else "fitted")
+    return finish(status, _result_msg(cur_m, len(tr), warn_short), cur_m, tr)
 
 
 def _public(m: Metrics) -> dict:
@@ -468,26 +505,35 @@ def _public(m: Metrics) -> dict:
 def _cut_msg(m: Metrics) -> str:
     if m["overset"] > 0:
         n = max(1, m["overLines"])
-        return f"No se puede cuadrar sin cortar: sobran ~{n} {'línea' if n == 1 else 'líneas'}: hay que cortar texto."
+        return f"No se puede ajustar sin cortar: sobran ~{n} {'línea' if n == 1 else 'líneas'}: hay que cortar texto."
     if m["holes"] > 0:
         return f"No se pudo quitar el hueco ({m['holes']} {'línea' if m['holes'] == 1 else 'líneas'}) con microajustes de tracking."
+    if m["emptyLast"] > 0:
+        return _short_msg(m)
     return ""
 
 
-def _result_msg(m: Metrics, n: int) -> str:
-    parts = [f"Cuadrado: {m['holes']} huecos" if m["holes"] != 1 else "Cuadrado: 1 hueco",
+def _short_msg(m: Metrics, prefix: str = "") -> str:
+    n = max(1, m["emptyLast"])
+    return f"{prefix}faltan ~{n} {'línea' if n == 1 else 'líneas'}: añade texto."
+
+
+def _result_msg(m: Metrics, n: int, warn_short: bool = False) -> str:
+    parts = [f"Ajustado: {m['holes']} huecos" if m["holes"] != 1 else "Ajustado: 1 hueco",
              f"tracking en {n} {'párrafo' if n == 1 else 'párrafos'}"]
     msg = ", ".join(parts)
     if m["overset"] > 0:
         k = max(1, m["overLines"])
         msg += f". Aún sobran ~{k} {'línea' if k == 1 else 'líneas'}: hay que cortar."
+    elif warn_short and m["emptyLast"] > 0:
+        msg += ". Aún " + _short_msg(m)
     return msg
 
 
 def run(base_idml: Path, state: dict, stories_xml: Dict[str, str], targets: Optional[List[str]] = None,
         max_delta: Optional[int] = None, workers: int = WORKERS, work_root: Optional[Path] = None) -> dict:
-    """Cuadra las historias `targets` (rutas `Stories/Story_x.xml`; por defecto todas las de `stories_xml` que se
-    puedan cuadrar). `base_idml` ya trae `stories_xml` aplicadas; `state` es el estado del job (inspect, mapping,
+    """Ajusta las historias `targets` (rutas `Stories/Story_x.xml`; por defecto todas las de `stories_xml` que se
+    puedan ajustar). `base_idml` ya trae `stories_xml` aplicadas; `state` es el estado del job (inspect, mapping,
     prep_cmds). Devuelve {"results": {ruta: {...}}, "range": N, "seconds": s}."""
     t0 = time.time()
     if "inspect" not in state or "mapping" not in state:
@@ -524,11 +570,6 @@ def run(base_idml: Path, state: dict, stories_xml: Dict[str, str], targets: Opti
                     results[path] = {"path": path, "status": "skip", "applied": False, "tracking": {}, "message": "La historia no está en el documento."}
                     continue
                 frames = st["frames"]
-                ncols = sum(int(frame_items[f].get("columns", 1)) for f in frames if f in frame_items)
-                if ncols < 2:
-                    results[path] = {"path": path, "status": "skip", "applied": False, "tracking": {},
-                                     "message": "Solo se cuadran historias de varias columnas o enlazadas."}
-                    continue
                 pages = sorted({eng._page_of(frame_items[f]["bounds"], sp_pages)[0] for f in frames if f in frame_items} - {None})
                 if not pages:
                     results[path] = {"path": path, "status": "skip", "applied": False, "tracking": {}, "message": "El marco no está en ninguna página."}

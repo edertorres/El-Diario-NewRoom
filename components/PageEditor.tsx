@@ -1,9 +1,9 @@
-import React, { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import React, { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { IntertitleRule } from '../utils/textMarkup';
 import { ChevronLeft, ChevronRight, ZoomIn, ZoomOut, Eye, EyeOff, RefreshCw, Loader2, AlertCircle, CornerDownRight, ImagePlus, Replace, X, Maximize2, Camera, Crosshair, AlignJustify } from 'lucide-react';
 import { AnalysisResult, FrameAnalysis, IDMLStory, UploadedImage } from '../types';
 import { assetUrl, previewTexts, analyzeIdml, copyfitStories } from '../services/previewApi';
-import { describeFit, type StoryFit } from '../utils/copyfit';
+import { describeFit, hasFitParagraphs, isBodyStory, shouldShowFit, textHash, type StoryFit } from '../utils/copyfit';
 import { getImageInfo } from '../utils/imageFit';
 import { normalizeTag } from '../utils/tagUtils';
 import { folioLabelSet } from '../utils/folio';
@@ -15,7 +15,7 @@ import { oversetView, oversetTitle } from '../utils/overset';
 import { getShowOverlays, setShowOverlays } from '../utils/typography';
 import {
     REFRESH_DEBOUNCE_MS, RefreshCoordinator, classifyCount, isLeyendaLabel, isEditableFrame, isEditableLabel, sanitizePlainText, textsDiffer, textsForFrames,
-    CountState, PpiLevel, effectivePpi, classifyPpi, imageForLabel, imagesSignature, isImageRendered, isEstimated, toDisplayText, fromDisplayText,
+    CountState, PpiLevel, effectivePpi, classifyPpi, withRenderOverset, imageForLabel, imagesSignature, isImageRendered, isEstimated, toDisplayText, fromDisplayText,
     PanelItemKind, PanelItem, buildReadingOrder, indexOfItem, stepItem, pairPhotoCaptions,
     PageBox, LastPick, boxKey, boxesAt, photoBoxAt, cycleSelect, describeItem, CYCLE_TOLERANCE_PX,
     DraftStore, Debouncer, DebouncedSync, PageImgRec, mergePageImages, pickScale, pageNeedsRender, gapLabel, mergeGaps,
@@ -42,9 +42,9 @@ interface PageEditorProps {
     buildPayload: (texts?: Record<string, string>) => Promise<{ blob: Blob, images: Array<{ name: string, file: Blob }> }>;
     /** XML de cada historia con el texto dado ({ruta: xml}, misma lógica que la exportación): lo que se envía al backend para renderizar con los estilos reales. */
     buildStories?: (texts: Record<string, string>, opts?: { withFit?: boolean }) => Record<string, string>;
-    /** Ajustes de "Cuadrar" vigentes al abrir el editor (por etiqueta normalizada); se descartan solos si el texto cambió. */
+    /** Ajustes de "Ajustar" vigentes al abrir el editor (por etiqueta normalizada); se descartan solos si el texto cambió. */
     initialFits?: Record<string, StoryFit>;
-    /** Cambian los ajustes de "Cuadrar" (alta, deshacer o descarte por edición): el padre los guarda para la exportación. */
+    /** Cambian los ajustes de "Ajustar" (alta, deshacer o descarte por edición): el padre los guarda para la exportación. */
     onFitsChange?: (fits: Record<string, StoryFit>) => void;
     /** Nuevo análisis del backend con los textos y las imágenes (firma) enviados. */
     onAnalysis: (result: AnalysisResult, texts: Record<string, string>, imagesSig: string) => void;
@@ -60,7 +60,7 @@ interface PageEditorProps {
     renderedImagesSig?: string;
     onAssignImage?: (label: string, file: File) => void;
     onRemoveImage?: (label: string) => void;
-    /** Tono y reglas de IA del proyecto (los mismos de StoryMapper) para "Ajustar a la medida". */
+    /** Tono y reglas de IA del proyecto (los mismos de StoryMapper) para "Reescribir con IA". */
     aiConfig?: AiConfig;
     fillThreshold?: number;
     className?: string;
@@ -122,6 +122,8 @@ interface BoxHandlers {
     clearHover: (key: string) => void;
     pickPhoto: (label: string) => void;
     removePhoto: (label: string) => void;
+    /** "Ajustar" el marco (tracking por párrafo en el backend). */
+    fitFrame: (label: string) => void;
 }
 
 // --------------------------------------------------------------------------- //
@@ -230,7 +232,7 @@ const TextBox = memo<{
     const f = r.frame;
     const key = `text:${normalizeTag(f.label)}`;
     const text = useDraft(store, f.label);
-    const st = classifyCount(text, f.capacityChars, f.capacityWords, fillThreshold, isEstimated(text, renderedText), isLeyendaLabel(f.label));
+    const st = withRenderOverset(classifyCount(text, f.capacityChars, f.capacityWords, fillThreshold, isEstimated(text, renderedText), isLeyendaLabel(f.label)), f);
     const ov = useMemo(() => oversetView(f, text, renderedText, isLeyendaLabel(f.label)), [f, text, renderedText]);
     const style2 = STATE_STYLE[st.state];
     const dirty = st.estimated;
@@ -344,6 +346,62 @@ const TextTop = memo<{ r: RectView; pageW: number; pageH: number; h: BoxHandlers
     </div>
 ));
 
+/** Resultado/progreso de "Ajustar" por marco. `hash` = texto para el que se calculó (si el texto cambia, el resultado ya no aplica). */
+interface FitUi { busy?: boolean; message?: string; ok?: boolean; hash?: string }
+
+/** Ancho de la etiqueta (pill) del marco: el botón "Ajustar" se coloca a su izquierda. */
+const usePillWidth = (key: string): number => {
+    const [w, setW] = useState(0);
+    useLayoutEffect(() => {
+        const el = document.querySelector<HTMLElement>(`[data-focus-key="${key}"]`);
+        if (!el) return;
+        const upd = () => setW(el.offsetWidth);
+        upd();
+        if (typeof ResizeObserver === 'undefined') return;
+        const ro = new ResizeObserver(upd);
+        ro.observe(el);
+        return () => ro.disconnect();
+    }, [key]);
+    return w;
+};
+
+const FitButton: React.FC<{ r: RectView; pageW: number; pageH: number; ui: FitUi | undefined; isSel: boolean; h: BoxHandlers }> = ({ r, pageW, pageH, ui, isSel, h }) => {
+    const label = r.frame.label;
+    const pillW = usePillWidth(`text:${normalizeTag(label)}`);
+    const busy = !!ui?.busy;
+    return (
+        <div style={cardStyleFor(r.bounds, pageW, pageH)} className="absolute z-40 pointer-events-none">
+            {/* Con "Etiquetas" apagado se oculta como el resto de indicadores, salvo en el marco seleccionado (sin data-ov) */}
+            <button type="button" data-ov={isSel ? undefined : ''} data-testid="fit-frame" data-fit-label={label}
+                onClick={() => h.fitFrame(label)} onMouseDown={e => e.preventDefault()} disabled={busy}
+                aria-label={`Ajustar ${label}`}
+                title="Ajustar: microajusta el tracking de unos pocos párrafos (±10, sin IA) para quitar huecos, recuperar líneas si sobra texto o llegar al pie si falta"
+                style={{ right: pillW + 4 }}
+                className="pointer-events-auto absolute top-full mt-0.5 flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] leading-none font-bold whitespace-nowrap shadow bg-white border border-indigo-300 text-indigo-700 hover:bg-indigo-50 disabled:opacity-70 focus-visible:ring-2 focus-visible:ring-indigo-600">
+                {busy ? <Loader2 size={10} className="animate-spin" /> : <AlignJustify size={10} />} {busy ? 'Ajustando…' : 'Ajustar'}
+            </button>
+        </div>
+    );
+};
+
+/** Botón "Ajustar" del marco, junto a su etiqueta: solo si el marco es de cuerpo y lo necesita (sobra texto, falta texto o huecos) y no está ya ajustado. Se suscribe a su propio texto: escribir en otro marco no lo repinta. */
+const FitTop = memo<{ r: RectView; store: DraftStore; pageW: number; pageH: number; fillThreshold: number; bodyOk: boolean; renderedText?: string; ui: FitUi | undefined; isSel: boolean; h: BoxHandlers }>(
+    ({ r, store, pageW, pageH, fillThreshold, bodyOk, renderedText, ui, isSel, h }) => {
+        const f = r.frame;
+        const text = useDraft(store, f.label);
+        const hasFit = useSyncExternalStore(store.subscribeAll, () => !!store.getFit(normalizeTag(f.label)));
+        const st = classifyCount(text, f.capacityChars, f.capacityWords, fillThreshold, false, isLeyendaLabel(f.label));
+        const show = shouldShowFit({
+            state: st.state, hasGaps: !!f.gaps?.length,
+            emptyLast: isEstimated(text, renderedText) ? 0 : f.emptyLast, // la medida es del último render: si el texto cambió, no vale
+            eligible: bodyOk && hasFitParagraphs(text), hasFit,
+            done: !!ui?.hash && !ui.busy && ui.hash === textHash(text), busy: ui?.busy,
+        });
+        if (!show) return null;
+        return <FitButton r={r} pageW={pageW} pageH={pageH} ui={ui} isSel={isSel} h={h} />;
+    },
+);
+
 /** Con "Etiquetas" apagado la página queda limpia: solo el marco en hover/seleccionado (data-hl) conserva contorno y botones. Se oculta con opacidad (siguen siendo enfocables con teclado). */
 const OVERLAYS_OFF_CSS = `
 [data-overlays="off"] [data-ov]:not([data-hl]):not(:focus-within):not(:focus-visible) { opacity: 0 !important; }
@@ -390,12 +448,14 @@ const RefreshControls: React.FC<{
 // --------------------------------------------------------------------------- //
 
 const statusFor = (text: string, f: FrameAnalysis, renderedTexts: Record<string, string>, fillThreshold: number) =>
-    classifyCount(text, f.capacityChars, f.capacityWords, fillThreshold, isEstimated(text, renderedTextOf(renderedTexts, f.label)), isLeyendaLabel(f.label));
+    withRenderOverset(classifyCount(text, f.capacityChars, f.capacityWords, fillThreshold, isEstimated(text, renderedTextOf(renderedTexts, f.label)), isLeyendaLabel(f.label)), f);
 
 type CommonPanelProps = Omit<React.ComponentProps<typeof FramePanel>, 'text' | 'overset' | 'onTextChange' | 'status' | 'photo' | 'ppi' | 'pxSize' | 'onPickPhoto' | 'onDropFile' | 'onRemovePhoto' | 'captions'>;
 
 interface FitControl {
-    ui: { busy?: boolean; message?: string; ok?: boolean } | undefined;
+    ui: FitUi | undefined;
+    /** Historia de cuerpo (estilo dominante no es título, leyenda, crédito ni folio). */
+    bodyOk: boolean;
     onFit: (label: string) => void;
     onUndo: (label: string) => void;
 }
@@ -406,10 +466,10 @@ const TextPanelHost: React.FC<{
     fitCtl?: FitControl;
 }> = ({ common, frame, store, renderedTexts, onChange, placeholder, forcedBreak, intertitleRule, fitCtl }) => {
     const text = useDraft(store, frame.label);
-    useSyncExternalStore(store.subscribeAll, () => store.version); // el cuadre se descarta al editar
+    useSyncExternalStore(store.subscribeAll, () => store.version); // el ajuste se descarta al editar
     const hasFit = !!store.getFit(normalizeTag(frame.label));
-    const fit = fitCtl && (frame.columns ?? 0) >= 2 && !isLeyendaLabel(frame.label)
-        ? { busy: !!fitCtl.ui?.busy, hasFit, message: fitCtl.ui?.message, ok: fitCtl.ui?.ok, canRun: text.trim().length > 0,
+    const fit = fitCtl && fitCtl.bodyOk && !isLeyendaLabel(frame.label)
+        ? { busy: !!fitCtl.ui?.busy, hasFit, message: fitCtl.ui?.message, ok: fitCtl.ui?.ok, canRun: hasFitParagraphs(text),
             onFit: () => fitCtl.onFit(frame.label), onUndo: () => fitCtl.onUndo(frame.label) }
         : undefined;
     return <FramePanel {...common} text={text} onTextChange={t => onChange(frame.label, t)} placeholder={placeholder} forcedBreak={forcedBreak} intertitleRule={intertitleRule} gaps={frame.gaps} fit={fit} status={statusFor(text, frame, renderedTexts, common.fillThreshold)}
@@ -706,11 +766,19 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
             : []);
     }), [editableFrames]);
     const onPage = useMemo(() => allRects.filter(r => r.page === page?.index), [allRects, page?.index]);
-    /** Historias de cuerpo de varias columnas (o enlazadas) cuyo primer tramo está en esta página: las que "Cuadrar página" ajusta. */
-    const pageFitLabels = useMemo(() => {
-        const seen = new Set<string>();
-        return onPage.filter(r => r.primary && (r.frame.columns ?? 0) >= 2 && !isLeyendaLabel(r.frame.label) && !seen.has(r.frame.label) && !!seen.add(r.frame.label)).map(r => r.frame.label);
-    }, [onPage]);
+    /** Historias de cuerpo (estilo dominante no es título, leyenda, crédito ni folio) por etiqueta normalizada: solo esas se ajustan. */
+    const bodyCache = useRef(new Map<string, { xml: string; ok: boolean }>());
+    const bodyLabels = useMemo(() => {
+        const out = new Set<string>();
+        for (const st of stories) {
+            const k = normalizeTag(st.scriptLabel);
+            if (!k || !st.originalXml) continue;
+            let c = bodyCache.current.get(st.name);
+            if (!c || c.xml !== st.originalXml) { c = { xml: st.originalXml, ok: isBodyStory(st.originalXml, st.scriptLabel) }; bodyCache.current.set(st.name, c); }
+            if (c.ok) out.add(k);
+        }
+        return out;
+    }, [stories]);
     const imageRects = useMemo(() => photoRects.filter(r => r.page === page?.index), [photoRects, page?.index]);
     const primaryPageOf = useCallback((label: string): number | null =>
         allRects.find(r => r.frame.label === label && r.primary)?.page ?? null, [allRects]);
@@ -816,9 +884,8 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
         refreshTimer.trigger();
     }, [store, sync, refreshTimer]);
 
-    // "Cuadrar": microajuste de tracking por párrafo calculado en el backend (sin IA); vale para el texto actual de cada historia
-    const [fitUi, setFitUi] = useState<Record<string, { busy?: boolean; message?: string; ok?: boolean }>>({});
-    const fitting = Object.values(fitUi).some(v => v.busy);
+    // "Ajustar": microajuste de tracking por párrafo calculado en el backend (sin IA); vale para el texto actual de cada historia
+    const [fitUi, setFitUi] = useState<Record<string, FitUi>>({});
     const fitFrames = useCallback(async (labels: string[]) => {
         const build = storiesXmlRef.current;
         if (!build || labels.length === 0) return;
@@ -827,39 +894,42 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
         const keys = labels.map(l => normalizeTag(l));
         const base = build(texts, { withFit: false });
         const pathOf: Record<string, string> = {};
+        const labelOf: Record<string, string> = Object.fromEntries(labels.map((l, i) => [keys[i], l]));
         labels.forEach((l, i) => { const p = Object.keys(build({ [l]: texts[l] ?? '' }, { withFit: false }))[0]; if (p) pathOf[keys[i]] = p; });
         setFitUi(cur => ({ ...cur, ...Object.fromEntries(keys.map(k => [k, { busy: true }])) }));
         try {
             const res = await copyfitStories(analysisRef.current.jobId, base, Object.values(pathOf));
             let changed = false;
-            const next: Record<string, { message?: string; ok?: boolean }> = {};
+            const next: Record<string, FitUi> = {};
             for (const k of keys) {
                 const r = pathOf[k] ? res[pathOf[k]] : undefined;
-                if (!r) { next[k] = { message: 'No se pudo cuadrar esta historia.', ok: false }; continue; }
+                if (!r) { next[k] = { message: 'No se pudo ajustar esta historia.', ok: false, hash: textHash(texts[labelOf[k]] ?? '') }; continue; }
                 if (r.applied) {
                     store.setFit(k, Object.fromEntries(Object.entries(r.tracking).map(([i, v]) => [Number(i), v])), r.message);
                     changed = true;
                 }
                 const d = describeFit(r);
-                next[k] = { message: d.text, ok: d.ok };
+                next[k] = { message: d.text, ok: d.ok, hash: textHash(texts[labelOf[k]] ?? '') };
             }
             setFitUi(cur => ({ ...cur, ...Object.fromEntries(keys.map(k => [k, next[k]])) }));
             if (changed) await refreshRef.current(); // el render y la exportación llevan el tracking elegido
         } catch (err: any) {
-            const msg = err?.status === 410 ? 'El análisis expiró: pulsa «Actualizar vista» y vuelve a intentarlo.' : (err?.message || 'No se pudo cuadrar');
-            setFitUi(cur => ({ ...cur, ...Object.fromEntries(keys.map(k => [k, { message: msg, ok: false }])) }));
+            const msg = err?.status === 410 ? 'El análisis expiró: pulsa «Actualizar vista» y vuelve a intentarlo.' : (err?.message || 'No se pudo ajustar');
+            setFitUi(cur => ({ ...cur, ...Object.fromEntries(keys.map(k => [k, { message: msg, ok: false, hash: textHash(texts[labelOf[k]] ?? '') }])) }));
         }
     }, [currentTexts, store, sync]);
+    const fitFramesRef = useRef(fitFrames);
+    fitFramesRef.current = fitFrames;
     const undoFit = useCallback((label: string) => {
         const k = normalizeTag(label);
         store.setFit(k, null);
-        setFitUi(cur => ({ ...cur, [k]: { message: 'Cuadre deshecho: el tracking vuelve al del estilo.', ok: true } }));
+        setFitUi(cur => ({ ...cur, [k]: { message: 'Ajuste deshecho: el tracking vuelve al del estilo.', ok: true } }));
         refreshRef.current();
     }, [store]);
-    // Un texto que cambia invalida el cuadre (lo descarta el DraftStore): el mensaje de resultado ya no aplica
+    // Un texto que cambia invalida el resultado (y el ajuste, que descarta el DraftStore): el mensaje ya no aplica y el botón vuelve a poder mostrarse
     useEffect(() => store.subscribeAll(() => {
         setFitUi(cur => {
-            const stale = Object.keys(cur).filter(k => cur[k].ok && !cur[k].busy && !store.getFit(k) && /^Cuadrado/.test(cur[k].message ?? ''));
+            const stale = Object.keys(cur).filter(k => cur[k].hash && !cur[k].busy && cur[k].hash !== textHash(store.get(k)));
             if (stale.length === 0) return cur;
             const n = { ...cur };
             for (const k of stale) delete n[k];
@@ -879,6 +949,7 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
         clearHover: key => setHoverKey(cur => (cur === key ? null : cur)),
         pickPhoto,
         removePhoto: label => latest.current.onRemoveImage?.(label),
+        fitFrame: label => { fitFramesRef.current([label]); },
     }), [handleChange, openPanel, selectItem, shouldCycleFromEditor, pickAt, pickPhoto]);
 
     // Soltar una imagen en cualquier punto: va al marco de FOTO de menor área bajo el cursor, aunque haya texto encima
@@ -966,7 +1037,7 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
             const k = normalizeTag(f.label);
             return <TextPanelHost common={common} frame={f} store={store} renderedTexts={renderedTexts} onChange={handleChange}
                 placeholder={placeholders?.[k]} forcedBreak={forcedBreakLabels?.has(k)} intertitleRule={interMax.get(k) ?? null}
-                fitCtl={buildStories ? { ui: fitUi[k], onFit: l => fitFrames([l]), onUndo: undoFit } : undefined} />;
+                fitCtl={buildStories ? { ui: fitUi[k], bodyOk: bodyLabels.has(k), onFit: l => fitFrames([l]), onUndo: undoFit } : undefined} />;
         }
         const rect = photoRects.find(r => normalizeTag(r.label) === normalizeTag(item.label));
         if (!rect) return null;
@@ -1022,14 +1093,6 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
                 <div className="flex items-center gap-3">
                     {notice && (
                         <span className="flex items-center gap-1.5 text-xs font-bold text-amber-700" role="alert"><AlertCircle size={13} /> {notice}</span>
-                    )}
-                    {buildStories && pageFitLabels.length > 0 && (
-                        <button onClick={() => fitFrames(pageFitLabels)} disabled={fitting || refreshing}
-                            className="px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 bg-white border border-gray-300 text-indigo-700 hover:bg-gray-50 disabled:opacity-50 transition-all active:scale-95"
-                            title="Microajusta el tracking de los párrafos de cuerpo de las notas de varias columnas de esta página para quitar huecos al pie de columna y reducir el texto sobrante (sin IA, sin cambiar el texto ni el cuerpo)"
-                            data-testid="fit-page">
-                            {fitting ? <Loader2 size={13} className="animate-spin" /> : <AlignJustify size={13} />} Cuadrar página
-                        </button>
                     )}
                     <RefreshControls store={store} computePending={computePending} refreshing={refreshing} error={error} pageStale={pageStale}
                         onRefresh={refresh} renderedTexts={renderedTexts} renderedImagesSig={renderedImagesSig} imagesSig={imagesSig} />
@@ -1122,6 +1185,11 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
                     {onPage.filter(r => r.last).map(r => (
                         <OversetMark key={`ov-${r.key}`} r={r} store={store} pageW={page.width} pageH={page.height}
                             renderedText={renderedTextOf(renderedTexts, r.frame.label)} h={handlers} />
+                    ))}
+                    {buildStories && onPage.filter(r => r.primary).map(r => (
+                        <FitTop key={`fit-${r.key}`} r={r} store={store} pageW={page.width} pageH={page.height} fillThreshold={fillThreshold}
+                            bodyOk={bodyLabels.has(normalizeTag(r.frame.label))} renderedText={renderedTextOf(renderedTexts, r.frame.label)} ui={fitUi[normalizeTag(r.frame.label)]}
+                            isSel={selectedKey === `text:${normalizeTag(r.frame.label)}`} h={handlers} />
                     ))}
                     {selected?.kind === 'text' && onPage.filter(r => r.primary && normalizeTag(r.frame.label) === normalizeTag(selected.label)).map(r => (
                         <TextTop key={`top-${r.key}`} r={r} pageW={page.width} pageH={page.height} h={handlers} />

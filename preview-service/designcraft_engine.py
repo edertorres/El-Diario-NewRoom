@@ -540,6 +540,24 @@ def _story_layouts(idml_path: Path, sids: Iterable[str]) -> Dict[str, dict]:
     return out
 
 
+_TRACKING_ATTR = re.compile(rb'<CharacterStyleRange\b[^>]*?\sTracking="([^"]*)"')
+
+
+def _tracking_sigs(idml_path: Path, sids: Iterable[str]) -> Dict[str, str]:
+    """{storyId IDML: firma} del tracking escrito en el XML de cada historia ('' si no hay ninguno)."""
+    out: Dict[str, str] = {}
+    with zipfile.ZipFile(idml_path) as z:
+        names = set(z.namelist())
+        for sid in sids:
+            path = f"Stories/Story_{sid}.xml"
+            if path not in names:
+                continue
+            vals = _TRACKING_ATTR.findall(z.read(path))
+            if vals:
+                out[sid] = hashlib.sha1(b"|".join(vals)).hexdigest()[:12]
+    return out
+
+
 _STORY_PATH = re.compile(r"Stories/Story_[A-Za-z0-9]+\.xml")
 MAX_STORY_XML = 2 * 1024 * 1024  # por historia
 MAX_STORIES_TOTAL = 16 * 1024 * 1024
@@ -791,7 +809,7 @@ def column_gaps(pdf_lines: List[List[tuple]], pdf_pages: List[int], story_frames
     `pdf_pages[k]` es el índice plano de la página que ocupa la posición k del PDF.
     Devuelve {id de historia DesignCraft: [{column, lines, frameId}]} solo para las historias analizadas; la columna
     es el número (1-based) dentro de la historia (todas las de todos sus marcos, en orden de enlace).
-    `cols_out` (opcional) recibe las columnas con sus líneas ({story, n, frame, page, rect, lines}): lo usa "Cuadrar".
+    `cols_out` (opcional) recibe las columnas con sus líneas ({story, n, frame, page, rect, lines}): lo usa "Ajustar".
     """
     page_pos = {pg: k for k, pg in enumerate(pdf_pages)}
     # columnas: (story, n_columna_en_la_historia, frameId, página, (x0, y0, x1, y1), área)
@@ -857,6 +875,26 @@ def column_gaps(pdf_lines: List[List[tuple]], pdf_pages: List[int], story_frames
             if lines_n >= min_lines:
                 out[sid].append({"column": c["n"], "lines": lines_n, "frameId": c["frame"]})
     return out
+
+
+def _empty_last(fr: dict, cols: List[dict], frame_items: Dict[int, dict], sp_pages: List[dict],
+                analyzed: set, copyfit_mod) -> Optional[int]:
+    """Líneas libres al pie de la ÚLTIMA columna de la historia (texto que no llega al pie; 0 si llega o si sobra
+    texto). None si no se puede saber: el texto está vacío, desborda, o algún marco de la historia está en una
+    página que este render no midió (faltarían sus líneas). Misma medida que usa "Ajustar" (copyfit.measure_columns)."""
+    if fr.get("chars", 0) <= 0:
+        return None
+    if fr.get("oversetChars", 0) > 0:
+        return 0
+    for fid in fr.get("frameIds", []):
+        fi = frame_items.get(fid)
+        pg, _ = _page_of(fi["bounds"] if fi else None, sp_pages)
+        if pg is None or pg not in analyzed:
+            return None
+    scols = [c for c in cols if c["story"] == fr["storyId"]]
+    if not scols or not any(c["lines"] for c in scols):
+        return None
+    return int(copyfit_mod.measure_columns(cols, fr["storyId"], 0, max(1, fr["chars"]))["emptyLast"])
 
 
 def _intersects(a, b) -> bool:
@@ -1251,7 +1289,21 @@ def analyze(idml_path, images: Iterable = (), mode: str = "page", fill_threshold
     user_stories = {d for lab, _, d in targets if norm_label(lab) in wanted_keys}
     # La clave ignora los saltos finales (el sondeo los descarta: `base` va sin ellos): el texto original de
     # DesignCraft termina en "\n" y el del usuario no, pero miden igual
-    ckey = {d: f"{norm_label(lab)}:{_sha(post_text[d].rstrip(chr(13) + chr(10)))}" for lab, _, d in targets}
+    # El tracking (Ajustar/Ajustar) cambia cuánto cabe sin cambiar el texto: forma parte de la clave, o la caché
+    # devolvería la capacidad medida SIN él y el contador seguiría diciendo lo de antes de ajustar.
+    try:
+        trk_sig = _tracking_sigs(idml_path, [sid for _, sid, _ in targets])
+    except (zipfile.BadZipFile, OSError) as e:  # accesorio: sin él la clave es solo el texto
+        logger.warning("No se pudo leer el tracking de las historias: %s", e)
+        trk_sig = {}
+    sid_of = {d: sid for _, sid, d in targets}
+
+    def make_key(d: int) -> str:
+        sig = trk_sig.get(sid_of[d], "")
+        lab = norm_label(next(l for l, _, dd in targets if dd == d))
+        return f"{lab}:{_sha(post_text[d].rstrip(chr(13) + chr(10)))}" + (f":t{sig}" if sig else "")
+
+    ckey = {d: make_key(d) for _, _, d in targets}
 
     def store_cap(d: int, raw: dict) -> None:
         cache[ckey[d]] = raw
@@ -1338,7 +1390,7 @@ def analyze(idml_path, images: Iterable = (), mode: str = "page", fill_threshold
     for d in probed_inline:  # el texto real puede diferir del predicho: se mide con el real
         if d in got and got[d].get("text", "") != post_text[d]:
             post_text[d] = got[d].get("text", "")
-            ckey[d] = f"{ckey[d].split(':')[0]}:{_sha(post_text[d].rstrip(chr(13) + chr(10)))}"
+            ckey[d] = make_key(d)
             size[d] = _probe_size(post_text[d], stories[d]["frames"], frame_items)
             probe_gets = []  # alinea mal: se ignoran todos los sondeos en línea
     todo: List[int] = []
@@ -1437,10 +1489,13 @@ def analyze(idml_path, images: Iterable = (), mode: str = "page", fill_threshold
                 all_pos = list(range(len(sp_pages)))
                 pdf_pages = all_pos if (pdf and src == pdf_clean) or want_pages is None else list(want_pages)
                 sf = {d: stories[d]["frames"] for _, _, d in targets}
-                found = column_gaps(pdf_lines, pdf_pages, sf, frame_items, sp_pages)
+                cols_all: List[dict] = []
+                found = column_gaps(pdf_lines, pdf_pages, sf, frame_items, sp_pages, cols_out=cols_all)
+                import copyfit  # import tardío: copyfit importa este módulo
                 for fr in frames:
                     fr["gaps"] = found.get(fr["storyId"], [])
                     fr["gapPages"] = pdf_pages  # páginas analizadas: los huecos de otras páginas no se tocan
+                    fr["emptyLast"] = _empty_last(fr, cols_all, frame_items, sp_pages, set(pdf_pages), copyfit)
         except Exception as e:  # noqa: BLE001
             logger.warning("No se pudieron calcular los huecos de columna: %s", e)
         finally:

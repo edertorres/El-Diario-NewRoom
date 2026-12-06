@@ -94,6 +94,20 @@ export const classifyCount = (
     return { ...base, state: 'fit', overChars: 0, overWords: 0, fillPct };
 };
 
+/**
+ * El render manda: si el último render (el texto no cambió desde entonces) dice que SOBRA texto (`oversetChars` > 0) el
+ * marco está desbordado aunque la capacidad medida diga lo contrario (p. ej. tras Ajustar, que cambia el tracking: la
+ * capacidad y el desbordado salen de mediciones distintas). Fija el estado 'over' con las cifras reales del render.
+ */
+export const withRenderOverset = (
+    st: CountStatus,
+    f: { oversetChars?: number; oversetWords?: number } | undefined,
+): CountStatus => {
+    const oc = f?.oversetChars ?? 0;
+    if (st.estimated || !(oc > 0) || st.state === 'empty') return st;
+    return { ...st, state: 'over', overChars: oc, overWords: f?.oversetWords ?? 0 };
+};
+
 export interface TextEdit { text: string; selStart: number; selEnd: number }
 
 /** Inserta el separador de crédito de foto ` @@ ` (solo LEYENDA) en el cursor; si la línea ya lo tiene, solo mueve el cursor tras él. */
@@ -245,7 +259,7 @@ export class DraftStore {
     private all = new Set<() => void>();
     private ver = 0;
 
-    /** Ajustes de "Cuadrar" por etiqueta: valen para el texto con el hash guardado y se descartan solos si cambia. */
+    /** Ajustes de "Ajustar" por etiqueta: valen para el texto con el hash guardado y se descartan solos si cambia. */
     private fits: Record<string, StoryFit> = {};
     /** Se llama (con la copia de todos los ajustes vigentes) cada vez que cambian: altas, bajas y descartes por edición. */
     onFitsChange?: (fits: Record<string, StoryFit>) => void;
@@ -872,11 +886,13 @@ export const gapLabel = (g: Pick<FrameGap, 'column' | 'lines'>): string =>
  * renderizadas (`gapPages`) y devuelve `gaps` únicamente para ellas. Un marco sin `gaps` hereda los anteriores; con
  * `gaps`, los huecos de marcos situados en páginas no analizadas se mantienen y los demás se sustituyen.
  */
-export const mergeGaps = <T extends Pick<FrameAnalysis, 'label' | 'rects'> & { gaps?: FrameGap[]; gapPages?: number[] }>(prev: T[] | undefined, next: T[]): T[] => {
+export const mergeGaps = <T extends Pick<FrameAnalysis, 'label' | 'rects'> & { gaps?: FrameGap[]; gapPages?: number[]; emptyLast?: number | null }>(prev: T[] | undefined, next: T[]): T[] => {
     if (!prev?.length) return next;
     const byLabel = new Map(prev.map(f => [normalizeTag(f.label), f]));
     return next.map(f => {
         const old = byLabel.get(normalizeTag(f.label))?.gaps ?? [];
+        const prevEmpty = byLabel.get(normalizeTag(f.label))?.emptyLast;
+        if (f.emptyLast == null && prevEmpty != null) f = { ...f, emptyLast: prevEmpty }; // página no medida: se conserva
         if (!f.gaps) return old.length ? { ...f, gaps: old } : f;
         const analyzed = new Set(f.gapPages ?? []);
         const pageOf = new Map(f.rects.map(r => [r.frameId, r.page]));

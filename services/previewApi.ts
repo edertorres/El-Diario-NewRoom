@@ -122,7 +122,7 @@ export const previewTexts = async (
 };
 
 /**
- * "Cuadrar": pide al backend el microajuste de tracking por párrafo (sin IA) de las historias `targets` (rutas de
+ * "Ajustar": pide al backend el microajuste de tracking por párrafo (sin IA) de las historias `targets` (rutas de
  * `stories`, que debe ser el XML BASE, sin ajustes previos). Devuelve {ruta: resultado}; si el análisis expiró lanza
  * un error con `status` 410.
  */
@@ -139,8 +139,8 @@ export const copyfitStories = async (
   if (opts.maxDelta != null) formData.append('max_delta', String(opts.maxDelta));
   const resp = await fetch(`${getApiUrl()}/copyfit`, { method: 'POST', headers: getAuthHeaders(), body: formData, signal: opts.signal });
   if (!resp.ok) {
-    const err = await resp.json().catch(() => ({ detail: 'No se pudo cuadrar' }));
-    throw Object.assign(new Error(err.detail || 'No se pudo cuadrar'), { status: resp.status });
+    const err = await resp.json().catch(() => ({ detail: 'No se pudo ajustar' }));
+    throw Object.assign(new Error(err.detail || 'No se pudo ajustar'), { status: resp.status });
   }
   return (await resp.json()).results;
 };

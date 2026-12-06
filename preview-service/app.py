@@ -287,7 +287,7 @@ async def analyze_idml(
             _jobs[job_id] = {"tmp_dir": str(tmp_dir), "created_at": time.time()}
         async with _analyze_sem:
             return await asyncio.to_thread(
-                _run_analyze, job_id, tmp_dir, idml_path, image_paths, mode, fill_threshold, None, opts
+                _run_analyze, job_id, tmp_dir, idml_path, image_paths, mode, fill_threshold, None, opts, gaps=opts.pdf
             )
     except designcraft_engine.DesignCraftError as exc:
         logger.error("DesignCraft falló: %s", exc)
@@ -428,7 +428,7 @@ async def copyfit_stories(
     targets: Optional[str] = Form(None),
     max_delta: Optional[int] = Form(None),
 ):
-    """Cuadrar: microajuste de tracking por párrafo (sin IA) para quitar huecos al pie de columna y reducir sobrantes.
+    """Ajustar: microajuste de tracking por párrafo (sin IA) para quitar huecos al pie de columna y reducir sobrantes.
 
     `job_id`: un análisis previo (/analyze o /preview-texts) del mismo documento. `stories` (JSON {ruta: xml}) como en
     /preview-texts, SIN ajustes de tracking previos. `targets` (JSON, lista de rutas de `stories`; por defecto todas las
@@ -473,7 +473,7 @@ async def copyfit_stories(
         raise
     except designcraft_engine.DesignCraftError as exc:
         logger.error("DesignCraft falló en /copyfit: %s", exc)
-        raise HTTPException(status_code=422, detail=f"No se pudo cuadrar: {exc}")
+        raise HTTPException(status_code=422, detail=f"No se pudo ajustar: {exc}")
     except Exception as exc:
         logger.exception("Error en /copyfit")
         raise HTTPException(status_code=500, detail=str(exc))

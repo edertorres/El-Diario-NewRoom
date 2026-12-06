@@ -6,6 +6,7 @@
 import { storageManager } from './storage/StorageManager';
 import { Template, DriveFolder } from '../types';
 import { StorageFile } from './storage/types';
+import { isNetworkError } from './networkError';
 
 export const listFolders = async (folderId: string): Promise<DriveFolder[]> => {
   const folders = await storageManager.listFolders(folderId);
@@ -176,12 +177,12 @@ export const getFolderInfo = async (folderId: string): Promise<DriveFolder> => {
   return { id: f.id, name: f.name };
 };
 
-export const validateFolderAccess = async (folderId: string): Promise<{ success: boolean; error?: string }> => {
+export const validateFolderAccess = async (folderId: string): Promise<{ success: boolean; error?: string; network?: boolean }> => {
   try {
     await getFolderInfo(folderId);
     return { success: true };
   } catch (err: any) {
     console.error(`Error de acceso a carpeta (${folderId}):`, err);
-    return { success: false, error: err.message };
+    return { success: false, error: err.message, network: isNetworkError(err) };
   }
 };

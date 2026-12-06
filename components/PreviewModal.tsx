@@ -28,7 +28,7 @@ interface PreviewModalProps {
     onAssignImage?: (label: string, file: File) => void;
     /** Quitar la foto de una etiqueta. */
     onRemoveImage?: (label: string) => void;
-    /** Tono y reglas de IA del proyecto, para "Ajustar a la medida" en el panel del marco. */
+    /** Tono y reglas de IA del proyecto, para "Reescribir con IA" en el panel del marco. */
     aiConfig?: AiConfig;
     /** Texto de ejemplo de la plantilla por etiqueta normalizada: placeholder gris de los marcos vacíos (nunca es contenido). */
     placeholders?: Record<string, string>;

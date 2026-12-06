@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   countText, classifyCount, sanitizePlainText, isEditableLabel, textsForFrames, textsDiffer,
   applyStoryEdit, upsertBatchBlock, RefreshCoordinator, isEstimated,
-  editableText, isLeyendaLabel, insertCredit, gapLabel, mergeGaps,
+  editableText, isLeyendaLabel, insertCredit, gapLabel, mergeGaps, withRenderOverset,
   effectivePpi, classifyPpi, imageForLabel, imagesSignature, isImageRendered, assignImage, unassignImage, PPI_GOOD, PPI_WARN,
 } from '../utils/pageEditor.ts';
 import {
@@ -428,4 +428,29 @@ console.log('gaps OK');
   assert.equal(getShowOverlays(), true); // sin almacenamiento: visibles, sin lanzar
   assert.doesNotThrow(() => setShowOverlays(false));
 }
+
+// --- Tras Ajustar el desbordado lo manda el render (no la capacidad medida antes del tracking) ---
+{
+  const text = 'x'.repeat(120);
+  // capacidad obsoleta (sin tracking): dice que cabe, pero el render dice que sobran 30
+  const stale = classifyCount(text, 130, 20, 0.9, false);
+  assert.equal(stale.state, 'fit');
+  const fixed = withRenderOverset(stale, { oversetChars: 30, oversetWords: 5 });
+  assert.deepEqual([fixed.state, fixed.overChars, fixed.overWords], ['over', 30, 5]);
+  // 'sobra N' con las cifras reales del render aunque la capacidad dé otra
+  const over = withRenderOverset(classifyCount(text, 80, 10, 0.9, false), { oversetChars: 25, oversetWords: 4 });
+  assert.deepEqual([over.state, over.overChars], ['over', 25]);
+  // sin desbordado en el render, o con el texto cambiado (estimado): no se toca
+  assert.equal(withRenderOverset(stale, { oversetChars: 0 }), stale);
+  const est = classifyCount(text, 130, 20, 0.9, true);
+  assert.equal(withRenderOverset(est, { oversetChars: 30 }), est);
+  assert.equal(withRenderOverset(classifyCount('', 130, 20, 0.9, false), { oversetChars: 30 }).state, 'empty');
+  // emptyLast se conserva al fusionar si el render no midió esa página
+  const rects = [{ frameId: 1, page: 0, bounds: [0, 0, 1, 1] }] as any;
+  const m = mergeGaps([{ label: 'T', rects, emptyLast: 2 }] as any, [{ label: 'T', rects }] as any);
+  assert.equal((m[0] as any).emptyLast, 2);
+  const m2 = mergeGaps([{ label: 'T', rects, emptyLast: 2 }] as any, [{ label: 'T', rects, emptyLast: 0 }] as any);
+  assert.equal((m2[0] as any).emptyLast, 0);
+}
+
 console.log('overlays OK');

@@ -1,11 +1,11 @@
-// Pruebas de "Cuadrar" en el frontend: el tracking elegido por el backend se escribe en el XML de la historia (render del editor y
+// Pruebas de "Ajustar" en el frontend: el tracking elegido por el backend se escribe en el XML de la historia (render del editor y
 // exportación IDML) y se descarta solo cuando el texto de la historia cambia.
 // Ejecutar: npx tsx tests/copyfit.test.ts
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { JSDOM } from 'jsdom';
 import JSZip from 'jszip';
-import { applyTrackingToXml, describeFit, fitMatches, paragraphSpans, textHash } from '../utils/copyfit.ts';
+import { applyTrackingToXml, describeFit, dominantParagraphStyle, fitMatches, hasFitParagraphs, isBodyStory, paragraphSpans, shouldShowFit, textHash } from '../utils/copyfit.ts';
 import { DraftStore } from '../utils/pageEditor.ts';
 
 const dom = new JSDOM('<!doctype html><html></html>');
@@ -39,15 +39,55 @@ assert.notEqual(textHash('Hola'), textHash('Hola.'));
 assert.ok(fitMatches({ hash: textHash('a b'), tracking: { 0: -5 } }, 'a b'));
 assert.ok(!fitMatches({ hash: textHash('a b'), tracking: { 0: -5 } }, 'a c'));
 assert.ok(!fitMatches({ hash: textHash('a b'), tracking: {} }, 'a b'), 'sin ajustes no hay ajuste');
-assert.equal(describeFit({ path: 'x', status: 'cut', applied: true, tracking: {}, message: 'Cuadrado: 0 huecos, tracking en 1 párrafo. Aún sobran ~9 líneas: hay que cortar.' }).ok, false);
-assert.match(describeFit({ path: 'x', status: 'cut', applied: true, tracking: {}, message: 'Cuadrado: 0 huecos. Aún sobran ~9 líneas: hay que cortar.' }).text, /corta texto o usa Ajustar a la medida/);
+assert.equal(describeFit({ path: 'x', status: 'cut', applied: true, tracking: {}, message: 'Ajustado: 0 huecos, tracking en 1 párrafo. Aún sobran ~9 líneas: hay que cortar.' }).ok, false);
+assert.match(describeFit({ path: 'x', status: 'cut', applied: true, tracking: {}, message: 'Ajustado: 0 huecos. Aún sobran ~9 líneas: hay que cortar.' }).text, /corta texto o usa Reescribir con IA/);
+
+// --- Ajustar por defecto: el aviso de "faltan" se explica igual que el de "sobran" ---
+assert.match(describeFit({ path: 'x', status: 'short', applied: true, tracking: {}, message: 'Ajustado: 0 huecos, tracking en 1 párrafo. Aún faltan ~3 líneas: añade texto.' }).text, /añade texto o usa Reescribir con IA/);
+assert.equal(describeFit({ path: 'x', status: 'short', applied: true, tracking: {}, message: 'x' }).ok, false);
+
+// --- Cuándo se muestra el botón "Ajustar" del marco ---
+{
+  const body = (style: string, t: string) => `<ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/${style}"><CharacterStyleRange><Content>${t}</Content></CharacterStyleRange></ParagraphStyleRange>`;
+  const long = 'Un párrafo de cuerpo con bastante texto para ser candidato, mucho más largo que sesenta caracteres.';
+  const xmlBody = `<Story>${body('TEXTOGENERAL', long + long)}${body('INTERTITULO', 'Un título')}${body('TEXTOGENERAL', long)}</Story>`;
+  assert.equal(dominantParagraphStyle(xmlBody), 'ParagraphStyle/TEXTOGENERAL');
+  assert.ok(isBodyStory(xmlBody, 'TEXTO1'), 'cuerpo, también de una sola columna (no se mira el número de columnas)');
+  assert.ok(!isBodyStory(`<Story>${body('TITULO', long)}</Story>`, 'TEXTO1'), 'estilo dominante de título');
+  assert.ok(!isBodyStory(`<Story>${body('LEYENDA', long)}</Story>`, 'TEXTO1'), 'estilo de leyenda');
+  assert.ok(!isBodyStory(`<Story>${body('CREDITO_FOTO', long)}</Story>`, 'TEXTO1'), 'estilo de crédito');
+  assert.ok(!isBodyStory(xmlBody, 'LEYENDA2') && !isBodyStory(xmlBody, 'TITULO'), 'etiquetas de título/leyenda');
+  assert.ok(!isBodyStory('', 'TEXTO1') && !isBodyStory(undefined, 'TEXTO1'));
+  assert.ok(hasFitParagraphs(`Titular corto\n${long}`));
+  assert.ok(!hasFitParagraphs('Titular corto\nOtro corto'), 'sin párrafos candidatos');
+  assert.ok(!hasFitParagraphs(''));
+
+  const base = { state: 'fit' as const, hasGaps: false, eligible: true, hasFit: false, done: false };
+  assert.equal(shouldShowFit(base), false, 'cabe y no hay huecos: no hace falta');
+  assert.equal(shouldShowFit({ ...base, state: 'over' }), true, 'sobra texto');
+  assert.equal(shouldShowFit({ ...base, state: 'short' }), true, 'falta texto (< fillThreshold)');
+  assert.equal(shouldShowFit({ ...base, hasGaps: true }), true, 'huecos al pie de columna');
+  for (const state of ['empty', 'unknown'] as const) assert.equal(shouldShowFit({ ...base, state }), false, state);
+  // el texto "cabe" pero deja 1-3 líneas libres al pie de la última columna: es donde el ajuste llega al pie
+  assert.equal(shouldShowFit({ ...base, emptyLast: 2 }), true, 'vacío al pie de la última columna');
+  assert.equal(shouldShowFit({ ...base, emptyLast: 0 }), false);
+  assert.equal(shouldShowFit({ ...base, emptyLast: null }), false);
+  assert.equal(shouldShowFit({ ...base, emptyLast: 2, hasFit: true }), false, 'ya ajustado');
+  assert.equal(shouldShowFit({ ...base, emptyLast: 2, done: true }), false, 'ya se calculó para este texto');
+  assert.equal(shouldShowFit({ ...base, state: 'empty', emptyLast: 3 }), false, 'texto vacío');
+  assert.equal(shouldShowFit({ ...base, emptyLast: 2, eligible: false }), false, 'no es cuerpo');
+  assert.equal(shouldShowFit({ ...base, state: 'over', eligible: false }), false, 'título, leyenda o sin párrafos candidatos');
+  assert.equal(shouldShowFit({ ...base, state: 'over', hasFit: true }), false, 'ya ajustado');
+  assert.equal(shouldShowFit({ ...base, state: 'over', done: true }), false, 'ya se calculó para este texto');
+  assert.equal(shouldShowFit({ ...base, state: 'over', done: true, busy: true }), true, 'mientras calcula conserva su estado de progreso');
+}
 
 // --- DraftStore: el ajuste se guarda junto al borrador y se descarta al cambiar el texto ---
 {
   const store = new DraftStore({ TEXTO1: 'uno dos tres' });
   const seen: string[] = [];
   store.onFitsChange = f => seen.push(Object.keys(f).join(','));
-  store.setFit('TEXTO1', { 1: -25 }, 'Cuadrado: 0 huecos, tracking en 1 párrafo');
+  store.setFit('TEXTO1', { 1: -25 }, 'Ajustado: 0 huecos, tracking en 1 párrafo');
   assert.deepEqual(store.getFit('TEXTO1')?.tracking, { 1: -25 });
   store.set('TEXTO1', 'uno dos tres\n\n'); // solo saltos finales: sigue valiendo
   assert.ok(store.getFit('TEXTO1'));

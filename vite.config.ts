@@ -14,7 +14,7 @@ export default defineConfig(({ mode }) => {
       host: '0.0.0.0',
       proxy: {
         '/api-preview': {
-          target: 'http://localhost:8000',
+          target: env.PREVIEW_PROXY_TARGET || process.env.PREVIEW_PROXY_TARGET || 'http://localhost:8000',
           changeOrigin: true,
           rewrite: (path) => path.replace(/^\/api-preview/, ''),
         },

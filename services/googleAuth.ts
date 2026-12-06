@@ -99,6 +99,7 @@ export interface AuthState {
 }
 
 import { getApiUrl } from './previewApi';
+import { fetchWithNetworkError, authServerMessage, isNetworkError } from './networkError';
 
 const CLIENT_ID = import.meta.env.VITE_GOOGLE_DRIVE_CLIENT_ID || '';
 // Scope completo de Drive para poder eliminar archivos existentes (no solo los creados por la app)
@@ -196,11 +197,11 @@ class GoogleAuthService {
 
   private async exchangeCodeForTokens(code: string) {
     // El intercambio se hace en el backend, que es quien posee el client secret
-    const response = await fetch(`${getApiUrl()}/auth/google/token`, {
+    const response = await fetchWithNetworkError(`${getApiUrl()}/auth/google/token`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ code, redirect_uri: window.location.origin }),
-    });
+    }, authServerMessage);
 
     const data = await response.json();
 
@@ -338,11 +339,11 @@ class GoogleAuthService {
 
   async refreshAccessToken(refreshToken: string): Promise<void> {
     try {
-      const response = await fetch(`${getApiUrl()}/auth/google/refresh`, {
+      const response = await fetchWithNetworkError(`${getApiUrl()}/auth/google/refresh`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ refresh_token: refreshToken }),
-      });
+      }, authServerMessage);
 
       const data = await response.json();
 
@@ -367,6 +368,11 @@ class GoogleAuthService {
       }
     } catch (e) {
       console.error('[GoogleAuth] Error en refreshAccessToken:', e);
+      if (isNetworkError(e)) {
+        // Sin esto el usuario quedaba "sin sesión" sin saber por qué
+        this.state = { ...this.state, isLoading: false, error: (e as Error).message };
+        this.notifyListeners();
+      }
     }
   }
 

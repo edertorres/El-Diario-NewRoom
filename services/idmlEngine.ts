@@ -117,7 +117,7 @@ export class IDMLEngine {
       this.stories.clear();
       this.spreads.clear();
       this.styles = {};
-      this.fits = {}; // los ajustes de "Cuadrar" son de la plantilla anterior
+      this.fits = {}; // los ajustes de "Ajustar" son de la plantilla anterior
       this.fonts = [];
       this.swatches = [];
 
@@ -1015,7 +1015,7 @@ export class IDMLEngine {
     return `ParagraphStyle/${styleName}`;
   }
 
-  /** Ajustes de "Cuadrar" por etiqueta normalizada; valen solo mientras el texto de la historia sea aquel para el que se calcularon. */
+  /** Ajustes de "Ajustar" por etiqueta normalizada; valen solo mientras el texto de la historia sea aquel para el que se calcularon. */
   private fits: Record<string, StoryFit> = {};
   setCopyfits(fits: Record<string, StoryFit>): void { this.fits = { ...fits }; }
   getCopyfits(): Record<string, StoryFit> { return { ...this.fits }; }
@@ -1496,7 +1496,7 @@ export class IDMLEngine {
    * XML de cada historia etiquetada con el texto recibido ({etiqueta: texto}), generado con la MISMA lógica
    * de inyección que la exportación (intertítulos `=`/automáticos, negrita `**`, crédito `@@`, viñetas, objetos anclados).
    * Devuelve {ruta dentro del IDML: xml}. No muta el estado del motor. El editor "Escribir en la página" lo
-   * envía al backend para que renderice exactamente lo que se exportará. Incluye el tracking de "Cuadrar" vigente
+   * envía al backend para que renderice exactamente lo que se exportará. Incluye el tracking de "Ajustar" vigente
    * (`withFit: false` da el XML base, el que se envía a /copyfit para calcularlo).
    */
   buildStoryXmls(texts: Record<string, string>, opts: { withFit?: boolean } = {}): Record<string, string> {

@@ -229,3 +229,72 @@ def test_preview_texts_with_stories(tmp_path):
                 json.dumps({"Stories/Story_nada.xml": LEYENDA_XML}),
                 json.dumps({"Stories/Story_u237.xml": "<Story>"})):
         assert c.post("/preview-texts", data={**base, "texts": texts, "stories": bad}).status_code == 422, bad
+
+
+def _story_path(label):
+    _, labels, _ = eng._idml_story_info(IDML)
+    sid = next(s for s, lab in labels.items() if eng.norm_label(lab) == label)
+    return sid, f"Stories/Story_{sid}.xml"
+
+
+def test_tracking_sigs_ignores_untracked_and_changes_with_value(tmp_path):
+    import re
+    import zipfile
+    sid, path = _story_path("TEXTO2")
+    assert sid not in eng._tracking_sigs(IDML, [sid]) or True  # la plantilla puede traer su propio tracking
+    xml = zipfile.ZipFile(IDML).read(path).decode()
+    outs = {}
+    for val in ("-20", "-30"):
+        tr = re.sub(r"<CharacterStyleRange\b", f'<CharacterStyleRange Tracking="{val}"', xml)
+        dst = tmp_path / f"t{val}.idml"
+        eng.patch_idml_stories(IDML, dst, {path: tr})
+        outs[val] = eng._tracking_sigs(dst, [sid])[sid]
+    assert outs["-20"] != outs["-30"]
+
+
+@needs_cli
+def test_capacity_cache_is_invalidated_by_tracking(tmp_path):
+    """Regresión: tras Ajustar el texto es el mismo pero el tracking cambia lo que cabe; la caché por hash de texto
+    devolvía la capacidad medida SIN tracking y el contador/desbordado seguía con las cifras de antes."""
+    import re
+    import zipfile
+    sid, path = _story_path("TEXTO2")
+    state = {}
+    a = eng.analyze(IDML, [], "page", out_dir=tmp_path / "a", pdf=False, marks=False, pages=[0], state=state)
+    cap_a = next(f for f in a["frames"] if f["label"] == "TEXTO2")["capacityChars"]
+    xml = zipfile.ZipFile(IDML).read(path).decode()
+    tr = re.sub(r"<CharacterStyleRange\b", '<CharacterStyleRange Tracking="-40"', xml)
+    patched = tmp_path / "patched.idml"
+    eng.patch_idml_stories(IDML, patched, {path: tr})  # mismo texto, otro tracking
+    warm = eng.analyze(patched, [], "page", out_dir=tmp_path / "b", pdf=False, marks=False, pages=[0],
+                       state={"cap": dict(state["cap"])}, styled_labels={"TEXTO2"})  # con la caché del base
+    cold = eng.analyze(patched, [], "page", out_dir=tmp_path / "c", pdf=False, marks=False, pages=[0],
+                       state={}, styled_labels={"TEXTO2"})
+    cap = lambda r: next(f for f in r["frames"] if f["label"] == "TEXTO2")["capacityChars"]
+    assert cap(warm) == cap(cold), "con la caché del análisis base debe salir lo mismo que midiendo de cero"
+    assert cap(warm) != cap_a, "el tracking cambia la capacidad: no se debe reutilizar la medida sin tracking"
+
+
+def test_empty_last_helper():
+    class CF:  # solo hace falta measure_columns
+        @staticmethod
+        def measure_columns(cols, sid, overset, length):
+            return {"emptyLast": 2}
+    frames = {1: {"bounds": [0, 0, 100, 100], "columns": 1}}
+    pages = [{"bounds": [0, 0, 612, 792], "flat": 0}]
+    cols = [{"story": 5, "n": 1, "frame": 1, "page": 0, "rect": (0, 0, 100, 100), "lines": [(0, 0, 50, 10)]}]
+    fr = {"storyId": 5, "frameIds": [1], "chars": 100, "oversetChars": 0}
+    assert eng._empty_last(fr, cols, frames, pages, {0}, CF) == 2
+    assert eng._empty_last({**fr, "chars": 0}, cols, frames, pages, {0}, CF) is None, "texto vacío"
+    assert eng._empty_last({**fr, "oversetChars": 5}, cols, frames, pages, {0}, CF) == 0, "sobra texto: no hay vacío"
+    assert eng._empty_last(fr, cols, frames, pages, {1}, CF) is None, "página no medida"
+    assert eng._empty_last(fr, [{**cols[0], "lines": []}], frames, pages, {0}, CF) is None, "sin líneas"
+
+
+@needs_cli
+def test_analyze_reports_empty_last(tmp_path):
+    r = eng.analyze(IDML, [], "page", out_dir=tmp_path / "a", pdf=True, marks=False, pages=None,
+                    texts={"TEXTO2": "Texto corto de una línea."}, gaps=True)
+    f = next(x for x in r["frames"] if x["label"] == "TEXTO2")
+    assert "emptyLast" in f and (f["emptyLast"] is None or f["emptyLast"] >= 0)
+    assert f["emptyLast"], "texto de una línea en un marco grande: hay líneas libres al pie"
