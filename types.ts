@@ -30,6 +30,8 @@ export interface IDMLStory {
   capacityWords?: number;   // Capacidad real medida por el backend (palabras)
   scriptLabel?: string;
   paragraphs?: IDMLParagraph[];
+  /** Regla de intertítulos automáticos: sale del GREP del estilo de párrafo de cuerpo (ver utils/textMarkup.detectIntertitleRule); null = sin regla. */
+  intertitleRule?: import('./utils/textMarkup').IntertitleRule | null;
 }
 
 export interface IDMLFrame {
@@ -148,6 +150,8 @@ export interface FrameAnalysis {
   label: string;
   storyId: number;
   frameIds: number[];
+  /** Columnas de todos los marcos de la historia ("Cuadrar" solo aplica con 2 o más). Ausente en backends antiguos. */
+  columns?: number;
   page: number | null;
   bounds: [number, number, number, number] | null;
   rects: FrameRect[];
@@ -157,8 +161,24 @@ export interface FrameAnalysis {
   capacityWords: number | null;
   oversetChars: number;
   oversetWords: number;
+  /** Texto compuesto por DesignCraft (lo que hay en el marco tras la inyección). Ausente en backends antiguos. */
+  composedText?: string;
+  /** Índice en CARACTERES de `composedText` donde deja de caber el texto; null/ausente si cabe o no se conoce. */
+  oversetAt?: number | null;
   fillPct: number | null;
   status: FrameStatus;
+  /** Huecos al pie de columna por reglas de separación (calculados por el backend con el PDF del render). */
+  gaps?: FrameGap[];
+  /** Páginas (0-based) cuyo PDF se midió en el último análisis. */
+  gapPages?: number[];
+}
+
+export interface FrameGap {
+  /** Columna (1-based) de la historia, contando las de todos sus marcos en orden. */
+  column: number;
+  /** Líneas de texto que caben en el hueco. */
+  lines: number;
+  frameId: number;
 }
 
 export interface PageRender {

@@ -1,5 +1,8 @@
-import type { FrameAnalysis, IDMLStory, PageRender } from '../types';
+import type { FrameAnalysis, FrameGap, IDMLStory, PageRender } from '../types';
 import { normalizeTag } from './tagUtils';
+import { folioLabelSet } from './folio';
+import { visibleText } from './textMarkup';
+import { fitMatches, textHash, type StoryFit } from './copyfit';
 
 /** Espera (ms) tras la última tecla antes de pedir al backend un re-render. */
 export const REFRESH_DEBOUNCE_MS = 800;
@@ -7,7 +10,8 @@ export const REFRESH_DEBOUNCE_MS = 800;
 /** Espera (ms) tras la última tecla antes de propagar lo escrito a las historias y al texto por lote. */
 export const SYNC_DEBOUNCE_MS = 300;
 
-export type CountState = 'short' | 'fit' | 'over' | 'unknown';
+/** `empty`: marco sin texto (en gris; al exportar se avisa). */
+export type CountState = 'empty' | 'short' | 'fit' | 'over' | 'unknown';
 
 export interface TextCount {
     chars: number;
@@ -30,35 +34,57 @@ export interface CountStatus extends TextCount {
     estimated: boolean;
 }
 
+/** La etiqueta es de una leyenda (la única donde `@@` separa el crédito de foto). */
+export const isLeyendaLabel = (label: string | null | undefined): boolean => normalizeTag(label).startsWith('LEYENDA');
+
+/**
+ * Texto tal como queda en el marco tras la inyección: sin la sintaxis de marcado, que no ocupa espacio
+ * (`**negrita**`, `=intertítulo`, `\no-intertítulo`; ver utils/textMarkup). En una leyenda `texto @@ crédito` pierde el
+ * `@@` y los espacios que lo rodean (la inyección recorta cada parte). Mismas reglas que IDMLEngine.getUpdatedStoryXml.
+ */
+export const editableText = (text: string, leyenda = false): string => {
+    let t = visibleText(text ?? '', leyenda);
+    if (leyenda) {
+        t = t.split(/\r?\n/).map(line => {
+            const at = line.indexOf('@@');
+            return at < 0 ? line : line.slice(0, at).trimEnd() + line.slice(at + 2).trim();
+        }).join('\n');
+    }
+    return t;
+};
+
 /**
  * Mismo criterio que el backend (designcraft_engine._fit_capacity): se recorta el texto y se cuentan
  * CARACTERES Unicode (puntos de código: un emoji o una letra con tilde cuentan 1, no los 2 de
  * `String.length` ni los bytes UTF-8); los saltos de línea cuentan como un carácter y las palabras
  * son tramos separados por espacios en blanco.
  */
-export const countText = (text: string): TextCount => {
-    const t = (text ?? '').normalize('NFC').trim();
+export const countText = (text: string, leyenda = false): TextCount => {
+    const t = editableText(text, leyenda).normalize('NFC').trim();
     let chars = 0;
     for (const _ of t) chars++;
     return { chars, words: t.split(/\s+/).filter(Boolean).length };
 };
 
 /**
- * Estado de un marco según su capacidad medida: faltan (por debajo del umbral de llenado),
+ * Estado de un marco según su capacidad medida: vacío (sin texto), faltan (por debajo del umbral de llenado),
  * cabe, o sobra (más caracteres O más palabras que la capacidad). Sin capacidad conocida: 'unknown'.
  * `estimated` marca que el texto cambió desde el último render (la cifra es aproximada).
+ * El conteo excluye la sintaxis de marcado (`**`, `=`, `\` y, con `leyenda`, `@@`); ver editableText.
  */
 export const classifyCount = (
     text: string,
     capacityChars: number | null | undefined,
     capacityWords: number | null | undefined,
     fillThreshold = 0.9,
-    estimated = false
+    estimated = false,
+    leyenda = false
 ): CountStatus => {
-    const { chars, words } = countText(text);
+    const { chars, words } = countText(text, leyenda);
     const capC = capacityChars ?? null;
     const capW = capacityWords ?? null;
     const base = { chars, words, capacityChars: capC, capacityWords: capW, estimated };
+    if (chars === 0) return { ...base, state: 'empty', overChars: 0, overWords: 0, fillPct: capC ? 0 : null };
     if (!capC) return { ...base, state: 'unknown', overChars: 0, overWords: 0, fillPct: null };
     const fillPct = Math.round((chars / capC) * 1000) / 10;
     const overChars = Math.max(0, chars - capC);
@@ -68,18 +94,80 @@ export const classifyCount = (
     return { ...base, state: 'fit', overChars: 0, overWords: 0, fillPct };
 };
 
+export interface TextEdit { text: string; selStart: number; selEnd: number }
+
+/** Inserta el separador de crédito de foto ` @@ ` (solo LEYENDA) en el cursor; si la línea ya lo tiene, solo mueve el cursor tras él. */
+export const insertCredit = (text: string, selStart: number, selEnd: number = selStart): TextEdit => {
+    const a = Math.max(0, Math.min(selStart, text.length));
+    const b = Math.max(a, Math.min(selEnd, text.length));
+    const ls = text.lastIndexOf('\n', a - 1) + 1;
+    const nl = text.indexOf('\n', a);
+    const line = text.slice(ls, nl < 0 ? text.length : nl);
+    const at = line.indexOf('@@');
+    if (at >= 0) {
+        let p = ls + at + 2;
+        if (text[p] === ' ') p++;
+        return { text, selStart: p, selEnd: p };
+    }
+    const before = text.slice(0, a).replace(/[ \t]+$/, '');
+    const after = text.slice(b).replace(/^[ \t]+/, '');
+    const ins = before === '' || before.endsWith('\n') ? '@@ ' : ' @@ ';
+    const pos = before.length + ins.length;
+    return { text: before + ins + after, selStart: pos, selEnd: pos };
+};
+
 /** El texto difiere (sin espacios en los extremos) del último renderizado: el contador es solo una estimación. */
 export const isEstimated = (text: string | undefined, renderedText: string | undefined): boolean =>
     (text ?? '').trim() !== (renderedText ?? '').trim();
 
-/** Texto plano: sin retornos de carro, separadores Unicode de línea/párrafo ni caracteres de control. */
+/**
+ * Salto de línea forzado (U+2028, Mayús+Intro en InDesign): rompe la línea SIN cerrar el párrafo. Se conserva
+ * de punta a punta (borrador, bloque ##ETIQUETA, inyección): dentro de un párrafo los estilos GREP que distinguen
+ * primera y segunda línea (p. ej. CREDITO PERIODISTA: nombre / medio) siguen aplicando, y su raya sale una vez.
+ * Cuenta como 1 carácter, igual que en el backend (_fit_capacity: len() de caracteres Unicode).
+ */
+export const LINE_SEP = '\u2028';
+
+/** Texto plano: sin retornos de carro, separadores de párrafo Unicode ni caracteres de control. El salto forzado (U+2028) se respeta. */
 export const sanitizePlainText = (text: string): string =>
     (text ?? '')
         .replace(/\r\n?/g, '\n')
-        .replace(/[\u2028\u2029]/g, '\n')
+        .replace(/\u2029/g, '\n')
         .replace(/\t/g, ' ')
         // eslint-disable-next-line no-control-regex
         .replace(/[\u0000-\u0009\u000B-\u001F\u007F]/g, '');
+
+/** Marca visible del salto forzado en los campos de texto (que no pintan U+2028): "↵" al final de la línea. */
+export const BREAK_MARK = '\u21B5';
+
+/**
+ * Texto del borrador -> texto del `<textarea>`: cada U+2028 se muestra como "↵" + salto de línea real, de modo que
+ * el periodista ve la línea cortada y la diferencia con un salto de párrafo (sin "↵"). Inversa: fromDisplayText.
+ */
+export const toDisplayText = (text: string): string => (text ?? '').replace(/\u2028/g, BREAK_MARK + '\n');
+
+/** Texto del `<textarea>` -> borrador: "↵" + salto = U+2028; un "↵" suelto (se borró su salto) se descarta. */
+export const fromDisplayText = (display: string): string =>
+    (display ?? '').replace(new RegExp(BREAK_MARK + '\\n', 'g'), LINE_SEP).replace(new RegExp(BREAK_MARK, 'g'), '');
+
+/**
+ * Salto de línea al pulsar Intro / Mayús+Intro en un campo de texto, sobre el texto MOSTRADO (con "↵"). Mayús+Intro
+ * siempre inserta salto forzado; Intro, solo si `forcedByDefault` (marco cuya plantilla es un único párrafo con
+ * salto forzado, como CREDITO PERIODISTA). Devuelve null si Intro debe quedar como salto de párrafo normal.
+ */
+export const insertLineBreak = (display: string, selStart: number, selEnd: number, opts: { shift: boolean; forcedByDefault: boolean }): TextEdit | null => {
+    if (!opts.shift && !opts.forcedByDefault) return null;
+    const a = Math.max(0, Math.min(selStart, selEnd, display.length));
+    const b = Math.max(0, Math.min(Math.max(selStart, selEnd), display.length));
+    const ins = BREAK_MARK + '\n';
+    return { text: display.slice(0, a) + ins + display.slice(b), selStart: a + ins.length, selEnd: a + ins.length };
+};
+
+/** El texto (plano, párrafos separados por \n) es un único párrafo que contiene un salto forzado (plantilla tipo CREDITO PERIODISTA). */
+export const hasForcedBreakParagraph = (content: string | null | undefined): boolean => {
+    const t = (content ?? '').trim();
+    return t.includes(LINE_SEP) && !/\n/.test(t);
+};
 
 /** Un marco es editable si tiene etiqueta y no es SOBRANTES. */
 export const isEditableLabel = (label: string | null | undefined): boolean => {
@@ -91,6 +179,7 @@ export const isEditableFrame = (f: Pick<FrameAnalysis, 'label'>): boolean => isE
 
 /** Mapa {etiqueta del frame: texto actual} para los marcos editables del análisis (según las historias). */
 export const textsForFrames = (frames: Array<Pick<FrameAnalysis, 'label'>>, stories: IDMLStory[]): Record<string, string> => {
+    const folio = folioLabelSet(stories); // FOLIO/FECHA los rellena la función Folio, no el editor
     const byTag = new Map<string, string>();
     for (const s of stories) {
         const k = normalizeTag(s.scriptLabel);
@@ -98,7 +187,7 @@ export const textsForFrames = (frames: Array<Pick<FrameAnalysis, 'label'>>, stor
     }
     const out: Record<string, string> = {};
     for (const f of frames) {
-        if (!isEditableFrame(f)) continue;
+        if (!isEditableFrame(f) || folio.has(normalizeTag(f.label))) continue;
         out[f.label] = byTag.get(normalizeTag(f.label)) ?? '';
     }
     return out;
@@ -133,7 +222,8 @@ export const applyStoryEdit = (stories: IDMLStory[], label: string, text: string
  */
 export const upsertBatchBlock = (batchText: string, label: string, text: string): string => {
     const key = normalizeTag(label);
-    const body = text.replace(/^##/gm, '# #'); // una línea ## inicial rompería el reparto por etiquetas
+    // una línea ## inicial rompería el reparto por etiquetas (solo tras \n: con /m, U+2028 también contaría como inicio de línea)
+    const body = text.replace(/(^|\n)##/g, '$1# #');
     const re = /##([^\n]+)\n([\s\S]*?)(?=\n##|$)/g;
     let m: RegExpExecArray | null;
     while ((m = re.exec(batchText)) !== null) {
@@ -155,8 +245,28 @@ export class DraftStore {
     private all = new Set<() => void>();
     private ver = 0;
 
-    constructor(initial: Record<string, string> = {}) {
+    /** Ajustes de "Cuadrar" por etiqueta: valen para el texto con el hash guardado y se descartan solos si cambia. */
+    private fits: Record<string, StoryFit> = {};
+    /** Se llama (con la copia de todos los ajustes vigentes) cada vez que cambian: altas, bajas y descartes por edición. */
+    onFitsChange?: (fits: Record<string, StoryFit>) => void;
+
+    constructor(initial: Record<string, string> = {}, initialFits: Record<string, StoryFit> = {}) {
         this.map = { ...initial };
+        for (const [k, f] of Object.entries(initialFits)) if (fitMatches(f, this.map[k] ?? '')) this.fits[k] = f;
+    }
+
+    /** Ajuste vigente de la historia (null si no hay o el texto ya no es aquel para el que se calculó). */
+    getFit(key: string): StoryFit | null { return fitMatches(this.fits[key], this.map[key] ?? '') ? this.fits[key] : null; }
+    fitsSnapshot(): Record<string, StoryFit> { return { ...this.fits }; }
+    /** Guarda (o quita con null) el ajuste de la historia para su texto ACTUAL. */
+    setFit(key: string, tracking: Record<number, number> | null, message?: string): void {
+        if (tracking && Object.keys(tracking).length > 0) this.fits[key] = { hash: textHash(this.map[key] ?? ''), tracking, message };
+        else if (key in this.fits) delete this.fits[key];
+        else return;
+        this.ver++;
+        this.subs.get(key)?.forEach(fn => fn());
+        this.all.forEach(fn => fn());
+        this.onFitsChange?.(this.fitsSnapshot());
     }
 
     get(key: string): string { return this.map[key] ?? ''; }
@@ -170,9 +280,12 @@ export class DraftStore {
     set(key: string, text: string): boolean {
         if (this.map[key] === text) return false;
         this.map[key] = text;
+        const dropped = key in this.fits && !fitMatches(this.fits[key], text);
+        if (dropped) delete this.fits[key]; // el ajuste valía para el texto anterior
         this.ver++;
         this.subs.get(key)?.forEach(fn => fn());
         this.all.forEach(fn => fn());
+        if (dropped) this.onFitsChange?.(this.fitsSnapshot());
         return true;
     }
 
@@ -618,6 +731,7 @@ export const buildAdjustPrompt = (p: AdjustPromptInput): string => {
         '- Conserva el sentido, los datos, los nombres propios y las cifras exactos.',
         '- Escribe en español.',
         '- Devuelve texto plano, sin markdown, sin comillas envolventes, sin explicaciones ni encabezados.',
+        '- Conserva tal cual el marcado del texto: **negrita**, las líneas que empiezan por "=" (intertítulo) o por "\\" (no es intertítulo) y "@@" (crédito); no añadas otro.',
         '- Mantén los mismos saltos de párrafo (el mismo número de párrafos separados por línea en blanco o salto de línea).',
         '',
         'Devuelve ÚNICAMENTE el texto resultante.',
@@ -744,3 +858,29 @@ export const cycleSelect = (
 /** Texto de una opción del selector "Ir a marco…": «TITULO1 · texto · pág. 2». */
 export const describeItem = (item: PanelItem, pageNumber: number | null): string =>
     `${item.label} · ${item.kind === 'photo' ? 'foto' : 'texto'}${pageNumber != null ? ` · pág. ${pageNumber}` : ''}`;
+
+
+// --------------------------------------------------------------------------- //
+// Huecos al pie de columna (los calcula el backend con el PDF del render)
+// --------------------------------------------------------------------------- //
+/** "Columna 2: hueco de 3 líneas" */
+export const gapLabel = (g: Pick<FrameGap, 'column' | 'lines'>): string =>
+    `Columna ${g.column}: hueco de ${g.lines} ${g.lines === 1 ? 'línea' : 'líneas'}`;
+
+/**
+ * Conserva los huecos de las páginas que el último refresco no analizó: el backend solo mide las páginas
+ * renderizadas (`gapPages`) y devuelve `gaps` únicamente para ellas. Un marco sin `gaps` hereda los anteriores; con
+ * `gaps`, los huecos de marcos situados en páginas no analizadas se mantienen y los demás se sustituyen.
+ */
+export const mergeGaps = <T extends Pick<FrameAnalysis, 'label' | 'rects'> & { gaps?: FrameGap[]; gapPages?: number[] }>(prev: T[] | undefined, next: T[]): T[] => {
+    if (!prev?.length) return next;
+    const byLabel = new Map(prev.map(f => [normalizeTag(f.label), f]));
+    return next.map(f => {
+        const old = byLabel.get(normalizeTag(f.label))?.gaps ?? [];
+        if (!f.gaps) return old.length ? { ...f, gaps: old } : f;
+        const analyzed = new Set(f.gapPages ?? []);
+        const pageOf = new Map(f.rects.map(r => [r.frameId, r.page]));
+        const kept = old.filter(g => { const pg = pageOf.get(g.frameId); return pg != null && !analyzed.has(pg); });
+        return { ...f, gaps: [...kept, ...f.gaps].sort((a, b) => a.column - b.column) };
+    });
+};

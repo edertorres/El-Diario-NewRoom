@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   countText, classifyCount, sanitizePlainText, isEditableLabel, textsForFrames, textsDiffer,
   applyStoryEdit, upsertBatchBlock, RefreshCoordinator, isEstimated,
+  editableText, isLeyendaLabel, insertCredit, gapLabel, mergeGaps,
   effectivePpi, classifyPpi, imageForLabel, imagesSignature, isImageRendered, assignImage, unassignImage, PPI_GOOD, PPI_WARN,
 } from '../utils/pageEditor.ts';
 import {
@@ -28,7 +29,9 @@ assert.equal(classifyCount('x'.repeat(100), 100, 20).state, 'fit');
 const over = classifyCount('x'.repeat(130), 100, 20);
 assert.equal(over.state, 'over'); assert.equal(over.overChars, 30); assert.equal(over.fillPct, 130);
 assert.equal(classifyCount('abc', null, null).state, 'unknown');
-assert.equal(classifyCount('', 100, 10).state, 'short');
+assert.equal(classifyCount('', 100, 10).state, 'empty'); // marco sin texto: estado Vacío (gris)
+assert.equal(classifyCount('  \n ', null, null).state, 'empty');
+assert.equal(classifyCount('', 100, 10).fillPct, 0);
 
 // palabras: si sobran palabras, 'over' aunque los caracteres quepan (caso ANTETITULO 14/12 pal)
 const wordsOver = classifyCount('a '.repeat(14).trim(), 122, 12);
@@ -41,7 +44,14 @@ assert.equal(classifyCount('abc', 100, 10, 0.9, true).estimated, true);
 assert.ok(!isEstimated(' hola ', 'hola')); assert.ok(isEstimated('hola!', 'hola')); assert.ok(isEstimated('x', undefined)); assert.ok(!isEstimated('', undefined));
 
 // --- texto plano ---
-assert.equal(sanitizePlainText('a\r\nb\rc\u2028d\te\u0000'), 'a\nb\nc\nd e');
+assert.equal(sanitizePlainText('a\r\nb\rc\u2029d\te\u0000'), 'a\nb\nc\nd e');
+// el salto de línea forzado (U+2028) se conserva: va dentro del párrafo (CREDITO PERIODISTA: nombre ↵ medio)
+assert.equal(sanitizePlainText('Ana\u2028Diario'), 'Ana\u2028Diario');
+assert.equal(countText('Ana\u2028Diario').chars, 10); // cuenta 1, como len() del backend
+assert.equal(countText('Ana\u2028Diario').words, 2);
+assert.equal(countText('\u2028 Ana\u2028').chars, 3); // en los extremos se recorta como un espacio (trim / str.strip)
+assert.equal(editableText('Ana\u2028Diario'), 'Ana\u2028Diario');
+assert.equal(editableText('a @@ b\u2028c', true), 'a' + 'b\u2028c');
 assert.ok(isEditableLabel('TEXTO1')); assert.ok(!isEditableLabel('sobrantes')); assert.ok(!isEditableLabel(' '));
 
 // --- historias ---
@@ -319,4 +329,86 @@ assert.equal(pickScale(1000, 2, 808), 2); // pantalla retina
 assert.equal(pickScale(3000, 1, 808), 2); // tope 2
 assert.equal(pickScale(0, 1, 808), 1.5); // sin medir: valor intermedio
 
+// --- sintaxis de marcado: no ocupa espacio en el marco ---
+assert.equal(editableText('Hola **Un título** fin'), 'Hola Un título fin');
+assert.equal(editableText('a\n**Inter**\nb'), 'a\nInter\nb');
+assert.equal(editableText('texto @@ Foto: X'), 'texto @@ Foto: X'); // fuera de LEYENDA `@@` es texto normal
+assert.equal(editableText('texto @@ Foto: X', true), 'textoFoto: X'); // la inyección recorta ambas partes
+assert.equal(editableText('uno @@ a\ndos @@ b', true), 'unoa\ndosb');
+assert.equal(isLeyendaLabel(' leyenda 2'), true);
+assert.equal(isLeyendaLabel('CHIMENEA'), false);
+assert.equal(countText('**Hola**').chars, 4);
+assert.equal(countText('ab @@ cd', true).chars, 4);
+assert.equal(countText('ab @@ cd').chars, 8);
+assert.equal(classifyCount('**' + 'x'.repeat(95) + '**', 100, 20).state, 'fit'); // 95 car, no 99
+assert.equal(classifyCount('x'.repeat(50) + ' @@ ' + 'y'.repeat(51), 100, 20, 0.9, false, true).state, 'over'); // 101 car
+assert.equal(classifyCount('x'.repeat(50) + ' @@ ' + 'y'.repeat(51), 150, 20, 0.9, false, false).state, 'short'); // 105 car
+
+// --- botones del panel: Crédito de foto (Intertítulo/Negrita: tests/textMarkup.test.ts) ---
+{
+  const c = insertCredit('Texto de la leyenda', 19);
+  assert.equal(c.text, 'Texto de la leyenda @@ '); assert.equal(c.selStart, c.text.length);
+  assert.equal(insertCredit('Texto  ', 5).text, 'Texto @@ '); // sin espacios duplicados
+  assert.equal(insertCredit('', 0).text, '@@ ');
+  assert.equal(insertCredit('uno\ndos', 4).text, 'uno\n@@ dos');
+  // ya hay crédito en la línea: no se duplica, el cursor va tras él
+  const again = insertCredit('Texto @@ Foto: X', 3);
+  assert.equal(again.text, 'Texto @@ Foto: X'); assert.equal(again.selStart, 9);
+}
+
 console.log('pageEditor OK');
+
+
+// --- salto de línea forzado: visualización y teclas ---
+import { LINE_SEP, BREAK_MARK, toDisplayText, fromDisplayText, insertLineBreak, hasForcedBreakParagraph } from '../utils/pageEditor.ts';
+assert.equal(LINE_SEP, '\u2028');
+assert.equal(toDisplayText('Ana\u2028Diario'), `Ana${BREAK_MARK}\nDiario`);
+assert.equal(fromDisplayText(`Ana${BREAK_MARK}\nDiario`), 'Ana\u2028Diario');
+assert.equal(fromDisplayText(toDisplayText('a\u2028b\nc\u2028')), 'a\u2028b\nc\u2028'); // ida y vuelta
+assert.equal(fromDisplayText(`Ana${BREAK_MARK}Diario`), 'AnaDiario'); // "↵" suelto (se borró su salto): se descarta
+assert.equal(fromDisplayText('uno\ndos'), 'uno\ndos'); // el párrafo normal no cambia
+// Mayús+Intro siempre inserta salto forzado; Intro solo en marcos con salto forzado por defecto
+assert.equal(insertLineBreak('Ana', 3, 3, { shift: false, forcedByDefault: false }), null);
+assert.deepEqual(insertLineBreak('Ana', 3, 3, { shift: true, forcedByDefault: false }), { text: `Ana${BREAK_MARK}\n`, selStart: 5, selEnd: 5 });
+assert.deepEqual(insertLineBreak('Ana Diario', 3, 4, { shift: false, forcedByDefault: true }), { text: `Ana${BREAK_MARK}\nDiario`, selStart: 5, selEnd: 5 });
+assert.equal(fromDisplayText(insertLineBreak('Ana Diario', 3, 4, { shift: true, forcedByDefault: false })!.text), 'Ana\u2028Diario');
+// plantilla de un único párrafo con salto forzado (CREDITO PERIODISTA) vs párrafos / sin salto
+assert.ok(hasForcedBreakParagraph('Victor Quinchía\u2028Periodista Diario del Otún'));
+assert.ok(!hasForcedBreakParagraph('uno\n\ndos\u2028tres'));
+assert.ok(!hasForcedBreakParagraph('Sin salto'));
+assert.ok(!hasForcedBreakParagraph(''));
+// upsertBatchBlock: U+2028 viaja intacto en el bloque (y un "##" tras el salto no se confunde con etiqueta de línea)
+{
+  const b = upsertBatchBlock('', 'CREDITO', 'Ana\u2028Diario');
+  assert.equal(b, '##CREDITO\nAna\u2028Diario');
+  assert.equal(parseBatchText(b).CREDITO, 'Ana\u2028Diario');
+  assert.equal(upsertBatchBlock(b, 'credito', 'Beto\u2028Otro'), '##CREDITO\nBeto\u2028Otro');
+  assert.equal(upsertBatchBlock('', 'X', 'a\u2028##b'), '##X\na\u2028##b');
+  assert.equal(upsertBatchBlock('', 'X', 'a\n##b'), '##X\na\n# #b');
+}
+// folio: los marcos FOLIO/FECHA no entran en los textos del editor
+{
+  const fol = (label: string, style: string) => ({ id: label, name: 'n', content: 'x', originalXml: `<Story><ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/${style}"/></Story>`, scriptLabel: label });
+  const t = textsForFrames([{ label: 'FOLIO' }, { label: 'FECHA' }, { label: 'TITULO1' }], [fol('FOLIO', 'FOLIO'), fol('FECHA', 'FECHA'), fol('TITULO1', 'TITULO1')] as any);
+  assert.deepEqual(t, { TITULO1: 'x' });
+}
+console.log('pageEditor (salto forzado / vacío) OK');
+
+// --- huecos al pie de columna ---
+assert.equal(gapLabel({ column: 2, lines: 3 }), 'Columna 2: hueco de 3 líneas');
+assert.equal(gapLabel({ column: 1, lines: 1 }), 'Columna 1: hueco de 1 línea');
+{
+  const fr = (label: string, rects: Array<[number, number]>, gaps?: any, gapPages?: number[]): any =>
+    ({ label, rects: rects.map(([frameId, page]) => ({ frameId, page, bounds: [0, 0, 1, 1] })), gaps, gapPages });
+  const prev = [fr('TEXTO1', [[1, 0], [2, 1]], [{ column: 1, lines: 4, frameId: 1 }, { column: 2, lines: 2, frameId: 2 }], [0, 1])];
+  // refresco solo de la página 0: sustituye los huecos de la 0 y conserva los de la 1
+  const next = [fr('TEXTO1', [[1, 0], [2, 1]], [], [0])];
+  assert.deepEqual(mergeGaps(prev, next)[0].gaps, [{ column: 2, lines: 2, frameId: 2 }]);
+  const next2 = [fr('TEXTO1', [[1, 0], [2, 1]], [{ column: 1, lines: 1, frameId: 1 }], [0])];
+  assert.deepEqual(mergeGaps(prev, next2)[0].gaps, [{ column: 1, lines: 1, frameId: 1 }, { column: 2, lines: 2, frameId: 2 }]);
+  // sin `gaps` en la respuesta (p. ej. /analyze): hereda los anteriores
+  assert.deepEqual(mergeGaps(prev, [fr('texto1', [[1, 0], [2, 1]])])[0].gaps, prev[0].gaps);
+  // sin análisis previo: tal cual
+  assert.equal(mergeGaps(undefined, next), next);
+}
+console.log('gaps OK');

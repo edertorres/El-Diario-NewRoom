@@ -4,11 +4,17 @@ import 'monaco-editor/min/vs/editor/editor.main.css';
 import { normalizeTag } from '../utils/tagUtils';
 import { getLimit } from '../utils/storyLimits';
 import { IDMLStory } from '../types';
+import { LINE_SEP } from '../utils/pageEditor';
+import { findUnpairedBold } from '../utils/textMarkup';
 
 interface MonacoEditorProps {
   value: string;
   onChange: (value: string) => void;
   stories: IDMLStory[];
+  /** Etiquetas (normalizadas) cuyo marco es un único párrafo con salto forzado (CREDITO): ahí Intro inserta U+2028. */
+  forcedBreakLabels?: Set<string>;
+  /** Etiquetas (normalizadas) que rellena la función Folio (FOLIO/FECHA): no se piden en el editor. */
+  folioLabels?: Set<string>;
   availableTags: string[];
   imageTags?: string[];
   placeholder?: string;
@@ -18,6 +24,12 @@ interface MonacoEditorProps {
     counts: Record<string, number>;
     limits: Record<string, number>;
   };
+  /**
+   * Texto desbordado por etiqueta normalizada: `from` es el índice dentro del texto del bloque (sin espacios en los
+   * extremos) desde donde no cabe; null = no se pudo señalar (solo el aviso del bloque). `approx`: el texto cambió
+   * desde el último render.
+   */
+  overset?: Record<string, { from: number | null; approx: boolean; chars: number; words: number }>;
 }
 
 type ColorGroup = { bg: string; border: string; text: string; id: number };
@@ -62,21 +74,34 @@ export const MonacoEditor: React.FC<MonacoEditorProps> = ({
   value,
   onChange,
   stories,
+  forcedBreakLabels,
+  folioLabels,
   availableTags,
   imageTags = [],
   placeholder = 'Escribe aquí usando ##ETIQUETA para cada sección...',
   className = '',
   isFullScreen = false,
-  inlineCharCounts
+  inlineCharCounts,
+  overset
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
-  const decorationsRef = useRef<string[]>([]);
+  // Colección de decoraciones: se actualiza con .set() (ids propios, sin acumular las anteriores) y siempre FUERA del
+  // ciclo de cambio del modelo (ver scheduleDecorations); deltaDecorations dentro de onDidChangeModelContent es la
+  // causa de "Invoking deltaDecorations recursively could lead to leaking decorations" y de las anotaciones duplicadas
+  const decorationsRef = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
+  const decoTickRef = useRef(false);
+  const forcedBreakRef = useRef<Set<string> | undefined>(forcedBreakLabels);
+  forcedBreakRef.current = forcedBreakLabels;
+  const folioRef = useRef<Set<string> | undefined>(folioLabels);
+  folioRef.current = folioLabels;
   const storiesRef = useRef<IDMLStory[]>(stories);
   const availableTagsRef = useRef<string[]>(availableTags);
   const imageTagsRef = useRef<string[]>(imageTags);
   const onChangeRef = useRef(onChange);
   const inlineCharCountsRef = useRef<typeof inlineCharCounts>(inlineCharCounts);
+  const oversetRef = useRef<typeof overset>(overset);
+  oversetRef.current = overset;
   const [missingInEditor, setMissingInEditor] = useState<string[]>([]);
   const internalValueRef = useRef<string>(value);
   const emittedQueueRef = useRef<string[]>([value]);
@@ -99,13 +124,23 @@ export const MonacoEditor: React.FC<MonacoEditorProps> = ({
 
   useEffect(() => {
     inlineCharCountsRef.current = inlineCharCounts;
-    updateDecorations();
+    scheduleDecorations();
   }, [inlineCharCounts]);
 
   // Reaplicar decoraciones si cambian historias, tags o valor externo
   useEffect(() => {
-    updateDecorations();
-  }, [stories, availableTags, imageTags, value, isFullScreen]);
+    scheduleDecorations();
+  }, [stories, availableTags, imageTags, value, isFullScreen, overset]);
+
+  /** Pide recalcular las decoraciones una sola vez por tick y fuera de cualquier callback del modelo. */
+  const scheduleDecorations = () => {
+    if (decoTickRef.current) return;
+    decoTickRef.current = true;
+    queueMicrotask(() => {
+      decoTickRef.current = false;
+      updateDecorations();
+    });
+  };
 
   const countChars = (text: string) => text.trim().length;
 
@@ -202,12 +237,70 @@ export const MonacoEditor: React.FC<MonacoEditorProps> = ({
       }
     }
 
-    decorationsRef.current = editor.deltaDecorations(decorationsRef.current, decorations);
+    // Texto desbordado: fondo rojo claro desde el punto de corte hasta el final del bloque + marca en el margen
+    const oversetMap = oversetRef.current;
+    if (oversetMap) {
+      for (let i = 0; i < matches.length; i++) {
+        const ov = oversetMap[matches[i].tagName];
+        if (!ov || ov.from == null) continue;
+        const nextStart = matches[i + 1]?.start ?? text.length;
+        const block = text.substring(matches[i].end, nextStart);
+        const lead = block.length - block.trimStart().length;
+        const trimmedLen = block.trim().length;
+        if (ov.from >= trimmedLen) continue;
+        const a = model.getPositionAt(matches[i].end + lead + ov.from);
+        const b = model.getPositionAt(matches[i].end + lead + trimmedLen);
+        const tip = `Texto desbordado: ${ov.chars.toLocaleString('es-CO')} caracteres${ov.words ? ` / ~${ov.words.toLocaleString('es-CO')} palabras` : ''}. Lo resaltado no cabe en el marco${ov.approx ? ' (aproximado: el texto cambió desde el último render)' : ''}.`;
+        decorations.push({
+          range: new monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column),
+          options: {
+            inlineClassName: ov.approx ? 'monaco-overset monaco-overset-approx' : 'monaco-overset',
+            linesDecorationsClassName: ov.approx ? 'monaco-overset-gutter monaco-overset-approx' : 'monaco-overset-gutter',
+            hoverMessage: { value: tip }
+          }
+        });
+      }
+    }
+
+    // Salto de línea forzado (U+2028): Monaco lo pinta como un carácter de reemplazo; se muestra como "↵" gris
+    const lsRe = new RegExp(LINE_SEP, 'g');
+    let ls: RegExpExecArray | null;
+    while ((ls = lsRe.exec(text)) !== null) {
+      const a = model.getPositionAt(ls.index);
+      const b = model.getPositionAt(ls.index + 1);
+      decorations.push({
+        range: new monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column),
+        options: {
+          inlineClassName: 'monaco-linesep',
+          after: { content: '↵', inlineClassName: 'monaco-linesep-mark' },
+          hoverMessage: { value: 'Salto de línea dentro del párrafo (Mayús+Intro). No crea un párrafo nuevo.' }
+        }
+      });
+    }
+
+    // `**` sin pareja: se imprimirían como texto; se resaltan como advertencia
+    const lineCount = model.getLineCount();
+    for (let ln = 1; ln <= lineCount; ln++) {
+      const lineText = model.getLineContent(ln);
+      if (!lineText.includes('**')) continue;
+      for (const off of findUnpairedBold(lineText)) {
+        decorations.push({
+          range: new monaco.Range(ln, off + 1, ln, off + 3),
+          options: {
+            inlineClassName: 'monaco-bold-unpaired',
+            hoverMessage: { value: '`**` sin pareja: se imprimirá como texto. Cierra la negrita con otro `**` o bórralo.' }
+          }
+        });
+      }
+    }
+
+    if (!decorationsRef.current) decorationsRef.current = editor.createDecorationsCollection();
+    decorationsRef.current.set(decorations);
 
     // Etiquetas presentes en IDML pero no en editor
     const editorTags = matches.map((m) => m.tagName);
-    const missing = idmlTags.filter((t) => !editorTags.includes(t));
-    setMissingInEditor(missing);
+    const missing = idmlTags.filter((t) => !editorTags.includes(t) && !folioRef.current?.has(t));
+    setMissingInEditor(prev => (prev.length === missing.length && prev.every((t, i) => t === missing[i]) ? prev : missing));
   };
 
   useEffect(() => {
@@ -228,7 +321,10 @@ export const MonacoEditor: React.FC<MonacoEditorProps> = ({
       guides: { indentation: false },
       cursorBlinking: 'blink',
       quickSuggestions: false,
-      contextmenu: false
+      contextmenu: false,
+      // U+2028 es un salto forzado legítimo del texto (no un terminador de línea del documento): sin avisos ni resaltado
+      unusualLineTerminators: 'off',
+      unicodeHighlight: { invisibleCharacters: false, ambiguousCharacters: false, nonBasicASCII: false }
     });
 
     editorRef.current = editor;
@@ -246,11 +342,45 @@ export const MonacoEditor: React.FC<MonacoEditorProps> = ({
       if (newValue !== value) {
         onChangeRef.current(newValue);
       }
-      updateDecorations();
+      scheduleDecorations();
     });
 
     // Decorations on initial render
-    updateDecorations();
+    scheduleDecorations();
+
+    // Salto de línea forzado: Mayús+Intro siempre; Intro a secas dentro del bloque de un marco de un solo párrafo con salto
+    // forzado (CREDITO). La línea ##ETIQUETA misma y el autocompletado abierto conservan el Intro normal.
+    const insertLineSep = () => {
+      const sels = editor.getSelections() ?? [];
+      editor.executeEdits('line-sep', sels.map(range => ({ range, text: LINE_SEP, forceMoveMarkers: true })));
+    };
+    const blockTagAt = (lineNumber: number): { tag: string; onTagLine: boolean } | null => {
+      const model = editor.getModel();
+      if (!model) return null;
+      for (let l = lineNumber; l >= 1; l--) {
+        const m = /^##([^\s]+)/.exec(model.getLineContent(l));
+        if (m) return { tag: normalizeTag(m[1]), onTagLine: l === lineNumber };
+      }
+      return null;
+    };
+    disposables.push(editor.onKeyDown((e) => {
+      if (e.keyCode !== monaco.KeyCode.Enter || e.ctrlKey || e.altKey || e.metaKey) return;
+      if (editor.getDomNode()?.querySelector('.suggest-widget.visible')) return;
+      const pos = editor.getPosition();
+      const block = pos ? blockTagAt(pos.lineNumber) : null;
+      let forced = !!block && !block.onTagLine && !!forcedBreakRef.current?.has(block.tag);
+      if (forced && pos) {
+        // Un segundo Intro justo tras un salto forzado (o en una línea vacía) sale del marco: salto normal, para poder
+        // separar bloques con una línea en blanco y escribir la siguiente ##ETIQUETA
+        const before = editor.getModel()!.getLineContent(pos.lineNumber).slice(0, pos.column - 1);
+        if (before.trim() === '' || before.endsWith(LINE_SEP)) forced = false;
+      }
+      if (!e.shiftKey && !forced) return;
+      if (e.shiftKey && block?.onTagLine) return;
+      e.preventDefault();
+      e.stopPropagation();
+      insertLineSep();
+    }));
 
     // Atajo Ctrl/Cmd + B para envolver con **...**
     const boldCommand = editor.addCommand(
@@ -363,8 +493,9 @@ export const MonacoEditor: React.FC<MonacoEditorProps> = ({
 
     return () => {
       disposables.forEach((d) => d.dispose());
+      decorationsRef.current?.clear();
       editor.dispose();
-      decorationsRef.current = [];
+      decorationsRef.current = null;
       editorRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -459,14 +590,14 @@ export const MonacoEditor: React.FC<MonacoEditorProps> = ({
           editor.restoreViewState(viewState);
         }
 
-        updateDecorations();
+        scheduleDecorations();
       }
     }
   }, [value]);
 
   // Reaplicar decoraciones al cambiar tags o fullscreen
   useEffect(() => {
-    updateDecorations();
+    scheduleDecorations();
     const editor = editorRef.current;
     if (editor) {
       editor.updateOptions({
@@ -496,6 +627,7 @@ export const MonacoEditor: React.FC<MonacoEditorProps> = ({
         </div>
       )}
       <div ref={containerRef} style={{ height: '100%', width: '100%' }} data-placeholder={placeholder} />
+      <div className="monaco-linesep-hint" data-testid="monaco-linesep-hint">**negrita** (Ctrl+B) · =Intertítulo · \No es intertítulo · Mayús+Intro: salto de línea dentro del párrafo (↵)</div>
     </div>
   );
 };

@@ -30,6 +30,14 @@ interface PreviewModalProps {
     onRemoveImage?: (label: string) => void;
     /** Tono y reglas de IA del proyecto, para "Ajustar a la medida" en el panel del marco. */
     aiConfig?: AiConfig;
+    /** Texto de ejemplo de la plantilla por etiqueta normalizada: placeholder gris de los marcos vacíos (nunca es contenido). */
+    placeholders?: Record<string, string>;
+    /** Etiquetas (normalizadas) de marcos de un único párrafo con salto forzado: Intro inserta U+2028. */
+    forcedBreakLabels?: Set<string>;
+    /** Pide al editor seleccionar el marco de texto con esa etiqueta (el `nonce` distingue peticiones repetidas). */
+    focusRequest?: { label: string; nonce: number } | null;
+    /** Último render mostrado y los textos con los que se hizo (el padre lo usa para resaltar el texto desbordado en el editor de texto). */
+    onRenderChange?: (render: { analysis: AnalysisResult; renderedTexts: Record<string, string> } | null) => void;
 }
 
 const fmt = (n: number) => n.toLocaleString('es-CO');
@@ -37,7 +45,7 @@ const fmt = (n: number) => n.toLocaleString('es-CO');
 /** Render ligero del editor: sin PDF ni marcas, solo la primera página y en WebP (el resto se pide al navegar). */
 const EDITOR_FIRST_RENDER: RenderOptions = { pdf: false, marks: false, pages: [0], scale: 1.5, format: 'webp' };
 
-export const PreviewModal: React.FC<PreviewModalProps> = ({ isOpen, onClose, stories, uploadedImages = [], initialMode = 'view', onStoryTextsChange, onAssignImage, onRemoveImage, aiConfig }) => {
+export const PreviewModal: React.FC<PreviewModalProps> = ({ isOpen, onClose, stories, placeholders, forcedBreakLabels, focusRequest, uploadedImages = [], initialMode = 'view', onStoryTextsChange, onAssignImage, onRemoveImage, aiConfig, onRenderChange }) => {
     const [showMarks, setShowMarks] = useState(true);
     const [includeImages, setIncludeImages] = useState(uploadedImages.length > 0);
     const [analysis, setAnalysis] = useState<AnalysisResult | null>(null);
@@ -52,6 +60,9 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({ isOpen, onClose, sto
     const [renderedTexts, setRenderedTexts] = useState<Record<string, string>>({});
     // Firma de las imágenes con las que se renderizó el análisis mostrado
     const [renderedImagesSig, setRenderedImagesSig] = useState('');
+    const onRenderChangeRef = useRef(onRenderChange);
+    onRenderChangeRef.current = onRenderChange;
+    useEffect(() => { onRenderChangeRef.current?.(analysis ? { analysis, renderedTexts } : null); }, [analysis, renderedTexts]);
     const storiesRef = useRef(stories);
     storiesRef.current = stories;
     const modeRef = useRef(mode);
@@ -156,7 +167,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({ isOpen, onClose, sto
                     } else {
                         let fresh;
                         if (sig === renderedImagesSig) {
-                            fresh = await previewTexts(jobId, texts, () => buildPayload(texts), { render: EDITOR_FIRST_RENDER });
+                            fresh = await previewTexts(jobId, texts, () => buildPayload(texts), { render: EDITOR_FIRST_RENDER, stories: idmlEngine.buildStoryXmls(texts) });
                         } else {
                             const { blob, images } = await buildPayload(texts);
                             fresh = await analyzeIdml(blob, images, 'page', 0.9, undefined, EDITOR_FIRST_RENDER);
@@ -314,6 +325,12 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({ isOpen, onClose, sto
                             renderedTexts={renderedTexts}
                             onTextsChange={handleTextsChange}
                             buildPayload={buildPayload}
+                            buildStories={idmlEngine.buildStoryXmls.bind(idmlEngine)}
+                            initialFits={idmlEngine.getCopyfits()}
+                            onFitsChange={fits => idmlEngine.setCopyfits(fits)}
+                            placeholders={placeholders}
+                            forcedBreakLabels={forcedBreakLabels}
+                            focusRequest={focusRequest}
                             images={uploadedImages}
                             renderedImagesSig={renderedImagesSig}
                             onAssignImage={onAssignImage}

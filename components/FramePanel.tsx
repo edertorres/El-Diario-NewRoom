@@ -1,21 +1,42 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, X, Sparkles, Loader2, Check, RotateCcw, Undo2, ImagePlus, Replace, AlertCircle } from 'lucide-react';
+import { ChevronLeft, ChevronRight, X, Sparkles, Loader2, Check, RotateCcw, Undo2, ImagePlus, Replace, AlertCircle, AlignJustify } from 'lucide-react';
 import type { UploadedImage } from '../types';
 import type { AiConfig } from '../services/gemini';
 import { generateText, hasAiKey } from '../services/gemini';
 import {
-    CountState, CountStatus, PanelItem, PhotoCaption, PpiLevel, buildAdjustPrompt, classifyPpi, cleanAiText, planAdjust, validateProposal,
+    CountState, CountStatus, PanelItem, PhotoCaption, PpiLevel, buildAdjustPrompt, classifyPpi, cleanAiText, gapLabel, insertCredit, isLeyendaLabel, planAdjust, validateProposal, toDisplayText, fromDisplayText, type TextEdit,
 } from '../utils/pageEditor';
+import { handleLineBreakKey } from '../utils/domText';
+import { oversetTitle, type OversetView } from '../utils/overset';
+import { OversetTextarea } from './OversetTextarea';
+import { detectAutoIntertitles, unpairedBoldInText, type IntertitleRule, toggleBold, toggleIntertitleLine, toggleNotIntertitleLine, toggleNotIntertitleAtLine } from '../utils/textMarkup';
 
 const fmt = (n: number) => n.toLocaleString('es-CO');
 
-const BAR: Record<CountState, string> = { short: 'bg-amber-500', fit: 'bg-green-600', over: 'bg-red-600', unknown: 'bg-gray-400' };
+const BAR: Record<CountState, string> = { empty: 'bg-gray-300', short: 'bg-amber-500', fit: 'bg-green-600', over: 'bg-red-600', unknown: 'bg-gray-400' };
 const PPI_STYLE: Record<PpiLevel, string> = { good: 'bg-green-600 text-white', warn: 'bg-amber-500 text-gray-900', low: 'bg-red-600 text-white' };
 
 export interface PanelCaption extends PhotoCaption {
     text: string;
+    /** Texto de ejemplo de la plantilla (gris, solo si el marco está vacío). */
+    placeholder?: string;
+    /** Marco de un solo párrafo con salto forzado: Intro inserta U+2028. */
+    forcedBreak?: boolean;
     status: CountStatus;
+    overset?: OversetView | null;
     onChange: (text: string) => void;
+}
+
+export interface FitState {
+    busy: boolean;
+    /** Hay un cuadre vigente para el texto actual. */
+    hasFit: boolean;
+    canRun: boolean;
+    /** Resultado de la última pulsación y si fue bueno (verde) o no (ámbar). */
+    message?: string;
+    ok?: boolean;
+    onFit: () => void;
+    onUndo: () => void;
 }
 
 interface FramePanelProps {
@@ -28,9 +49,21 @@ interface FramePanelProps {
     /** Texto (marcos de texto): mismo borrador que el marco de la página. */
     text: string;
     onTextChange: (text: string) => void;
+    /** Texto de ejemplo de la plantilla (gris claro, itálica; solo se ve con el marco vacío; nunca es contenido). */
+    placeholder?: string;
+    /** Marco de un solo párrafo con salto forzado (CREDITO): Intro inserta U+2028 en lugar de un párrafo nuevo. */
+    forcedBreak?: boolean;
     status: CountStatus;
+    /** Texto desbordado del marco (desde dónde no cabe); null/undefined: cabe. */
+    overset?: OversetView | null;
     fillThreshold: number;
     aiConfig?: AiConfig;
+    /** Regla de intertítulos automáticos de la historia (GREP de la plantilla; null/undefined: no hay). */
+    intertitleRule?: IntertitleRule | null;
+    /** Huecos al pie de columna del marco (lo calcula el backend). */
+    gaps?: Array<{ column: number; lines: number; frameId: number }>;
+    /** "Cuadrar" (microajuste de tracking por párrafo): solo en historias de cuerpo de varias columnas o enlazadas. */
+    fit?: FitState;
     /** Fotos */
     photo?: UploadedImage;
     ppi?: number | null;
@@ -45,13 +78,94 @@ interface FramePanelProps {
     onResizeStart?: (e: React.PointerEvent) => void;
 }
 
+/**
+ * Botones de marcado: usan la sintaxis que entiende la inyección (utils/textMarkup): `**negrita**`, `=Intertítulo`,
+ * `\No es intertítulo` y, en LEYENDA, `texto @@ crédito`. Operan sobre el textarea indicado (selección o línea del
+ * cursor) y devuelven el texto nuevo por `onChange`. Con intertítulos automáticos (`intertitleRule`) lista los detectados.
+ */
+const MarkupBar: React.FC<{
+    label: string; text: string; intertitleRule: IntertitleRule | null; getTextarea: () => HTMLTextAreaElement | null; onChange: (text: string) => void;
+}> = ({ label, text, intertitleRule, getTextarea, onChange }) => {
+    const leyenda = isLeyendaLabel(label);
+    const unpaired = unpairedBoldInText(text);
+    const detected = leyenda ? [] : detectAutoIntertitles(text, intertitleRule);
+    const apply = (edit: (t: string, a: number, b: number) => TextEdit) => {
+        const ta = getTextarea();
+        // El textarea muestra los saltos forzados como "↵" + salto: la selección está en esas coordenadas
+        const shown = toDisplayText(text);
+        const r = edit(shown, ta?.selectionStart ?? shown.length, ta?.selectionEnd ?? shown.length);
+        if (r.text !== shown) onChange(fromDisplayText(r.text));
+        requestAnimationFrame(() => { ta?.focus(); ta?.setSelectionRange(r.selStart, r.selEnd); });
+    };
+    const btn = 'px-2.5 py-1.5 rounded-lg text-xs font-bold bg-white border border-gray-300 text-gray-700 hover:bg-gray-50';
+    return (
+        <div className="space-y-1" data-testid="markup-bar">
+            <div className="flex flex-wrap items-center gap-2">
+                <button type="button" className={btn} onClick={() => apply(toggleBold)}
+                    title="Pone la selección (o la palabra del cursor) en negrita: **texto**">Negrita</button>
+                {!leyenda && (
+                    <button type="button" className={btn} onClick={() => apply((t, a) => toggleIntertitleLine(t, a))}
+                        title="Alterna el intertítulo de la línea del cursor: =Texto">Intertítulo</button>
+                )}
+                {!leyenda && intertitleRule != null && (
+                    <button type="button" className={btn} onClick={() => apply((t, a) => toggleNotIntertitleLine(t, a))}
+                        title="La línea corta del cursor NO es intertítulo: \Texto">No es intertítulo</button>
+                )}
+                {leyenda && (
+                    <button type="button" className={btn} onClick={() => apply((t, a, b) => insertCredit(t, a, b))}
+                        title="Separa el crédito de la foto: texto @@ crédito">Crédito de foto</button>
+                )}
+            </div>
+            <p className="text-[11px] text-gray-500" data-testid="markup-hint">
+                Negrita: <code>**texto**</code>. {!leyenda && <>Intertítulo: <code>=Texto</code>. </>}
+                {!leyenda && intertitleRule != null && <>Línea que no lo es: <code>\Texto</code>. </>}
+                {leyenda && <>Crédito de foto: <code>texto @@ Foto: Autor</code>.</>}
+            </p>
+            {unpaired.length > 0 && (
+                <div className="rounded-lg border border-amber-300 bg-amber-50 p-2 space-y-0.5" data-testid="unpaired-bold" role="note">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-amber-900">
+                        ** sin pareja ({unpaired.length}): se imprimen como texto. Cierra la negrita con otro **
+                    </div>
+                    {unpaired.slice(0, 5).map(u => (
+                        <p key={`${u.lineIndex}:${u.offset}`} className="text-xs text-amber-900 truncate" title={u.line}>
+                            Línea {u.lineIndex + 1}: «…<mark className="bg-amber-300 rounded px-0.5">**</mark>{u.line.slice(u.offset + 2, u.offset + 32)}»
+                        </p>
+                    ))}
+                </div>
+            )}
+            {detected.length > 0 && (
+                <div className="rounded-lg border border-green-200 bg-green-50/60 p-2 space-y-1" data-testid="auto-intertitles">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-green-800">Intertítulos detectados ({detected.length}) · líneas que cumplen el GREP de la plantilla{intertitleRule?.max ? ` (hasta ${intertitleRule.max} caracteres)` : ''}</div>
+                    <ul className="space-y-1">
+                        {detected.map(d => (
+                            <li key={d.lineIndex} className="flex items-center justify-between gap-2 text-xs text-gray-800">
+                                <span className="truncate font-bold" title={d.text}>{d.text}</span>
+                                <button type="button" className="shrink-0 px-2 py-0.5 rounded-md text-[11px] font-bold bg-white border border-gray-300 text-gray-700 hover:bg-gray-50"
+                                    onClick={() => onChange(toggleNotIntertitleAtLine(text, d.lineIndex))}>No es intertítulo</button>
+                            </li>
+                        ))}
+                    </ul>
+                </div>
+            )}
+        </div>
+    );
+};
+
+/** Aviso del texto desbordado (el resaltado rojo del cuadro de texto marca desde dónde no cabe). */
+const OversetNote: React.FC<{ overset: OversetView }> = ({ overset }) => (
+    <div className="rounded-lg border border-red-300 bg-red-50 px-2.5 py-1.5 text-xs text-red-800" data-testid="overset-note" role="note">
+        <span className="font-bold">{oversetTitle(overset)}.</span>{' '}
+        {overset.from != null ? 'Lo resaltado en rojo es lo que no cabe en el marco.' : 'No se pudo señalar el punto de corte en este texto.'}
+    </div>
+);
+
 const Meter: React.FC<{ status: CountStatus; threshold: number; compact?: boolean }> = ({ status: st, threshold, compact }) => {
     const pct = st.fillPct != null ? Math.min(100, st.fillPct) : 0;
     const msg = st.state === 'over'
         ? (st.overChars > 0 ? `sobran ${fmt(st.overChars)} car` : `sobran ${fmt(st.overWords)} pal`)
         : st.state === 'short' && st.capacityChars != null
             ? `faltan ${fmt(Math.max(0, Math.ceil(st.capacityChars * threshold) - st.chars))} car`
-            : st.state === 'fit' ? 'cabe' : 'sin medir';
+            : st.state === 'fit' ? 'cabe' : st.state === 'empty' ? 'vacío' : 'sin medir';
     return (
         <div className="space-y-1" data-testid="meter">
             {!compact && (
@@ -71,6 +185,29 @@ const Meter: React.FC<{ status: CountStatus; threshold: number; compact?: boolea
 };
 
 type Proposal = { text: string; issues: string[]; ok: boolean; status: CountStatus };
+
+const FitBox: React.FC<{ fit: FitState }> = ({ fit }) => (
+    <div className="space-y-2 rounded-xl border border-gray-200 bg-gray-50/70 p-3" data-testid="fit-box">
+        <div className="flex flex-wrap items-center gap-2">
+            <button type="button" onClick={fit.onFit} disabled={fit.busy || !fit.canRun} data-testid="fit-run"
+                className="px-3 py-2 rounded-lg text-xs font-bold flex items-center gap-1.5 bg-gray-800 text-white hover:bg-gray-900 disabled:opacity-40 transition-all active:scale-95"
+                title="Microajusta el tracking (±0,01 em como máximo, sin IA y sin cambiar el texto ni el cuerpo) de los párrafos que haga falta para quitar huecos al pie de columna y reducir el texto sobrante">
+                {fit.busy ? <Loader2 size={14} className="animate-spin" /> : <AlignJustify size={14} />} Cuadrar
+            </button>
+            {fit.hasFit && (
+                <button type="button" onClick={fit.onUndo} disabled={fit.busy} data-testid="fit-undo"
+                    className="px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1 bg-white border border-gray-300 text-gray-700 hover:bg-gray-50 disabled:opacity-40">
+                    <Undo2 size={13} /> Deshacer cuadre
+                </button>
+            )}
+        </div>
+        {fit.busy && <p className="text-xs text-gray-700 font-bold flex items-center gap-1.5" role="status"><Loader2 size={12} className="animate-spin" /> Probando microajustes de tracking…</p>}
+        {!fit.busy && fit.message && (
+            <p className={`text-xs font-bold ${fit.ok ? 'text-green-700' : 'text-amber-800'}`} role="status" data-testid="fit-message">{fit.message}</p>
+        )}
+        {!fit.busy && !fit.message && fit.hasFit && <p className="text-xs font-bold text-green-700" role="status">Cuadre aplicado al texto actual.</p>}
+    </div>
+);
 
 const AiAdjust: React.FC<{
     label: string; text: string; status: CountStatus; fillThreshold: number; aiConfig?: AiConfig;
@@ -183,7 +320,7 @@ const AiAdjust: React.FC<{
 };
 
 export const FramePanel: React.FC<FramePanelProps> = ({
-    item, index, total, onPrev, onNext, onClose, text, onTextChange, status, fillThreshold, aiConfig,
+    item, index, total, onPrev, onNext, onClose, text, onTextChange, placeholder, forcedBreak, status, overset, fillThreshold, aiConfig, intertitleRule = null, gaps, fit,
     photo, ppi, pxSize, onPickPhoto, onDropFile, onRemovePhoto, captions = [], narrow, width, onResizeStart,
 }) => {
     const taRef = useRef<HTMLTextAreaElement>(null);
@@ -241,16 +378,37 @@ export const FramePanel: React.FC<FramePanelProps> = ({
             <div className="flex-1 overflow-y-auto p-4 space-y-4">
                 {item.kind === 'text' ? (
                     <>
-                        <textarea
+                        <OversetTextarea
                             ref={taRef}
-                            value={text}
-                            onChange={e => onTextChange(e.target.value)}
+                            text={text}
+                            highlightFrom={overset?.from}
+                            approx={overset?.approx}
+                            wrapperClassName="rounded-xl bg-white"
+                            sharedClassName="p-3 rounded-xl border-2 font-sans leading-relaxed"
+                            onChange={e => onTextChange(fromDisplayText(e.target.value))}
+                            onKeyDown={e => handleLineBreakKey(e, !!forcedBreak)}
+                            placeholder={placeholder}
                             spellCheck
                             lang="es"
                             aria-label={`Texto de ${item.label} (panel)`}
-                            className="w-full min-h-[200px] h-64 resize-y p-3 rounded-xl border-2 border-gray-200 focus:border-indigo-500 outline-none font-sans text-gray-900 leading-relaxed"
+                            className="min-h-[200px] h-64 resize-y border-gray-200 focus:border-indigo-500 outline-none text-gray-900 placeholder:text-gray-300 placeholder:italic"
                             style={{ fontSize: 16 }}
                         />
+                        {overset && <OversetNote overset={overset} />}
+                        <p className="text-[11px] text-gray-500" data-testid="linebreak-hint">
+                            {forcedBreak
+                                ? <>Intro inserta un salto de línea dentro del párrafo (<span className="font-bold">↵</span>): nombre y medio van en el mismo párrafo.</>
+                                : <>Mayús+Intro: salto de línea dentro del párrafo (<span className="font-bold">↵</span>); Intro crea un párrafo nuevo.</>}
+                            {placeholder && !text.trim() && ' El texto gris es solo una guía de la plantilla: no se exporta.'}
+                        </p>
+                        <MarkupBar label={item.label} text={text} intertitleRule={intertitleRule} getTextarea={() => taRef.current} onChange={onTextChange} />
+                        {gaps && gaps.length > 0 && (
+                            <div className="rounded-lg border border-amber-300 bg-amber-50 p-2 space-y-0.5" data-testid="panel-gaps" role="note">
+                                {gaps.map(g => <p key={`${g.frameId}:${g.column}`} className="text-xs font-bold text-amber-900">{gapLabel(g)}</p>)}
+                                <p className="text-[11px] text-amber-800">Las reglas de separación del estilo (conservar con siguiente, líneas juntas...) dejan espacio sin usar al pie de la columna mientras el texto sigue en la siguiente.</p>
+                            </div>
+                        )}
+                        {fit && <FitBox fit={fit} />}
                         <Meter status={status} threshold={fillThreshold} />
                         <AiAdjust key={item.label} label={item.label} text={text} status={status} fillThreshold={fillThreshold} aiConfig={aiConfig} onApply={onTextChange} />
                     </>
@@ -290,9 +448,17 @@ export const FramePanel: React.FC<FramePanelProps> = ({
                                 <label className="text-[11px] font-bold uppercase tracking-wider text-gray-500" htmlFor={`cap-${c.label}`}>
                                     {c.role === 'leyenda' ? 'Leyenda' : 'Crédito'} · {c.label}
                                 </label>
-                                <textarea id={`cap-${c.label}`} value={c.text} onChange={e => c.onChange(e.target.value)} spellCheck lang="es"
+                                <OversetTextarea id={`cap-${c.label}`} text={c.text} highlightFrom={c.overset?.from} approx={c.overset?.approx}
+                                    wrapperClassName="rounded-xl bg-white" sharedClassName="p-2.5 rounded-xl border-2 font-sans"
+                                    onChange={e => c.onChange(fromDisplayText(e.target.value))} spellCheck lang="es"
+                                    onKeyDown={e => handleLineBreakKey(e, !!c.forcedBreak)} placeholder={c.placeholder}
                                     aria-label={`Texto de ${c.label}`} rows={3}
-                                    className="w-full resize-y p-2.5 rounded-xl border-2 border-gray-200 focus:border-indigo-500 outline-none text-gray-900" style={{ fontSize: 16 }} />
+                                    className="resize-y border-gray-200 focus:border-indigo-500 outline-none text-gray-900 placeholder:text-gray-300 placeholder:italic" style={{ fontSize: 16 }} />
+                                {c.overset && <OversetNote overset={c.overset} />}
+                                {c.role === 'leyenda' && (
+                                    <MarkupBar label={c.label} text={c.text} intertitleRule={null}
+                                        getTextarea={() => document.getElementById(`cap-${c.label}`) as HTMLTextAreaElement | null} onChange={c.onChange} />
+                                )}
                                 <Meter status={c.status} threshold={fillThreshold} compact />
                             </div>
                         ))}

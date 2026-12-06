@@ -114,7 +114,9 @@ export const UserManual: React.FC<UserManualProps> = ({ isOpen, onClose }) => {
                 </h4>
                 <ul className="list-disc list-inside space-y-1.5 text-xs text-amber-800 font-medium">
                   <li>No te preocupes por el orden; puedes poner las etiquetas en cualquier secuencia.</li>
-                  <li>Usa **negrita** para resaltar partes importantes; el inyector las respetará.</li>
+                  <li>Usa **negrita** para resaltar partes importantes (en cualquier marco, varias veces por párrafo); el inyector pone la variante negrita de la fuente y los asteriscos no se imprimen ni se cuentan. Los <code className="bg-white px-1 rounded border border-amber-200">**</code> se emparejan de izquierda a derecha y los espacios pegados a ellos quedan fuera de la negrita. Un <code className="bg-white px-1 rounded border border-amber-200">**</code> sin pareja se imprime como texto y el editor lo resalta en ámbar.</li>
+                  <li>Los intertítulos los gobierna la plantilla: si el estilo del cuerpo del texto tiene un estilo GREP (por ejemplo, líneas de hasta 40 caracteres con un estilo de carácter), toda línea que cumple la expresión se convierte sola en intertítulo y pasa al estilo de párrafo que se llame igual que ese estilo de carácter (si no existe, queda en el cuerpo y el GREP la formatea). Sin GREP no hay intertítulos automáticos. Para forzar uno escribe la línea con <code className="bg-white px-1 rounded border border-amber-200">=</code> delante (ej. <code className="bg-white px-1 rounded border border-amber-200">=Petro y la reforma</code>); si una línea cumple la expresión pero no es intertítulo, empieza con <code className="bg-white px-1 rounded border border-amber-200">\</code> (ej. <code className="bg-white px-1 rounded border border-amber-200">\Frase corta</code>).</li>
+                  <li>Para evitar una última línea con una sola palabra corta, la inyección une las dos últimas palabras de cada párrafo con un espacio de no separación (se puede desactivar en Reglas IA).</li>
                   <li>El botón <strong>"Validar Documento"</strong> te avisará si has olvidado alguna etiqueta importante o si hay errores de formato antes de exportar.</li>
                 </ul>
               </div>
@@ -190,6 +192,14 @@ export const UserManual: React.FC<UserManualProps> = ({ isOpen, onClose }) => {
                 <div className="flex items-center gap-2 text-sm text-gray-700">
                   <CheckCircle2 className="text-green-500" size={16} />
                   <span>Un panel inferior resume los frames con desborde o con texto de menos, y el botón <strong>Descargar PDF</strong> guarda la página.</span>
+                </div>
+                <div className="flex items-center gap-2 text-sm text-gray-700">
+                  <CheckCircle2 className="text-green-500" size={16} />
+                  <span>Si el texto no cabe, en <strong>Escribir en la página</strong> aparece un <strong>+</strong> rojo (como en InDesign) en la esquina inferior derecha del último marco de la nota; al pasar el cursor dice cuántos caracteres y palabras sobran, y al hacer clic abres el marco. En el cuadro de texto (del marco y del panel) y en el editor de texto por lote, el texto que no cabe se resalta en <strong>rojo claro</strong> desde el punto de corte. Se actualiza con cada render, también tras <strong>Cuadrar</strong> y <strong>Deshacer cuadre</strong>; mientras escribes, el resaltado se ve atenuado (aproximado) hasta el siguiente render.</span>
+                </div>
+                <div className="flex items-center gap-2 text-sm text-gray-700">
+                  <CheckCircle2 className="text-green-500" size={16} />
+                  <span>En <strong>Escribir en la página</strong>, el botón <strong>Cuadrar</strong> del panel de una nota de varias columnas (o <strong>Cuadrar página</strong>, arriba) ajusta el <em>tracking</em> de unos pocos párrafos, sin IA y sin cambiar el texto ni el cuerpo, para quitar los huecos al pie de columna y reducir el texto sobrante (rango ±10 milésimas de em; se puede ampliar a ±20 con la etiqueta de documento <code>CUADRAR_TRACKING</code> en la plantilla). Si hay que cortar, lo dice (<strong>sobran ~N líneas</strong>). El ajuste vale solo para ese texto: si lo editas se descarta; <strong>Deshacer cuadre</strong> lo quita. Se imprime igual que se ve: va dentro del IDML exportado.</span>
                 </div>
                 <div className="flex items-center gap-2 text-sm text-gray-700">
                   <CheckCircle2 className="text-green-500" size={16} />

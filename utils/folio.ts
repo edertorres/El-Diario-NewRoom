@@ -160,7 +160,7 @@ const decodeXml = (s: string) => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').r
 const encodeXml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 const CONTENT_RE = /<Content>([^<]*)<\/Content>/g;
-const styleKind = (xml: string): 'FOLIO' | 'FECHA' | null => {
+export const styleKind = (xml: string): 'FOLIO' | 'FECHA' | null => {
   const m = xml.match(/AppliedParagraphStyle="([^"]*)"/g);
   if (!m) return null;
   for (const a of m) {
@@ -168,6 +168,19 @@ const styleKind = (xml: string): 'FOLIO' | 'FECHA' | null => {
     if (last === 'FOLIO' || last === 'FECHA') return last;
   }
   return null;
+};
+
+/** True si la historia (XML) es de folio/fecha: la rellena la función Folio, no el texto del usuario. */
+export const isFolioStoryXml = (xml: string | undefined | null): boolean => !!xml && styleKind(xml) !== null;
+
+/** Etiquetas (normalizadas) de las historias que rellena el Folio (estilo de párrafo FOLIO o FECHA). */
+export const folioLabelSet = (stories: Array<{ scriptLabel?: string; originalXml?: string }>): Set<string> => {
+  const out = new Set<string>();
+  for (const s of stories) {
+    const k = (s.scriptLabel ?? '').trim().replace(/\s+/g, '').toUpperCase();
+    if (k && isFolioStoryXml(s.originalXml)) out.add(k);
+  }
+  return out;
 };
 
 const contentsOf = (xml: string): string[] => Array.from(xml.matchAll(CONTENT_RE), m => decodeXml(m[1]));

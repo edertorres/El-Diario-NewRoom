@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import struct
+import statistics
 import subprocess
 import zipfile
 import xml.etree.ElementTree as ET
@@ -444,6 +445,171 @@ def _idml_story_info(idml_path: Path):
     return order, labels, texts
 
 
+# Fuentes de símbolos (viñetas): su tramo no es texto del usuario ni sirve para medir la capacidad
+_SYMBOL_FONT = re.compile(r"zapf|dingbats|wingdings|webdings|symbol", re.I)
+# Estilo de carácter del crédito de foto de una leyenda (va al final y no es "cuerpo")
+_CREDIT_STYLE = "CREDITOLEYENDA"
+_OBJECT_MARKS = ("\ufffc", "\x08")  # marcador de objeto anclado dentro de un Content
+
+
+def _csr_font(csr) -> str:
+    f = csr.get("AppliedFont") or ""
+    if not f:
+        for el in csr.iter():
+            if _local(el.tag) == "AppliedFont":
+                f = el.text or ""
+                break
+    return f
+
+
+def _story_layout(xml: bytes) -> dict:
+    """Estructura de una historia del IDML, en el mismo orden y con el mismo texto que `_idml_story_info`.
+
+    Devuelve {"text": texto (Content + "\n" por Br), "body_end": offset en BYTES UTF-8 donde termina el
+    último tramo de cuerpo (None si no hay), "fixed": [(ini, fin)] rangos en bytes de caracteres que no
+    escribe el usuario: viñetas de fuente de símbolos y marcadores de objetos anclados}.
+    Un tramo de cuerpo no usa fuente de símbolos, no es CREDITOLEYENDA y no contiene objetos anclados.
+    """
+    root = ET.fromstring(xml)
+    parts: List[str] = []
+    pos = [0]
+    fixed: List[tuple] = []
+    body_end: List[Optional[int]] = [None]
+
+    def add(txt: str) -> tuple:
+        a = pos[0]
+        parts.append(txt)
+        pos[0] += len(txt.encode("utf-8"))
+        return a, pos[0]
+
+    def csr_visit(csr) -> None:
+        style = csr.get("AppliedCharacterStyle") or ""
+        symbol = bool(_SYMBOL_FONT.search(_csr_font(csr)))
+        credit = _CREDIT_STYLE in style
+        anchored = any(_local(c.tag) not in ("Properties", "Content", "Br") for c in csr)
+        for c in csr:
+            t = _local(c.tag)
+            if t == "Content":
+                txt = c.text or ""
+                a, b = add(txt)
+                if symbol:
+                    fixed.append((a, b))
+                else:
+                    # marcadores de objeto anclado: fijos aunque el tramo sea de texto
+                    off = a
+                    for ch in txt:
+                        n = len(ch.encode("utf-8"))
+                        if ch in _OBJECT_MARKS:
+                            fixed.append((off, off + n))
+                        off += n
+                    if not credit and not anchored and txt:
+                        body_end[0] = b
+            elif t == "Br":
+                add("\n")
+
+    def visit(el) -> None:
+        for c in el:
+            t = _local(c.tag)
+            if t == "CharacterStyleRange":
+                csr_visit(c)
+            elif t == "Content":
+                add(c.text or "")
+            elif t == "Br":
+                add("\n")
+            elif t not in ("Properties",):
+                visit(c)
+
+    story = next((e for e in root.iter() if _local(e.tag) == "Story"), root)
+    visit(story)
+    return {"text": "".join(parts), "body_end": body_end[0], "fixed": fixed}
+
+
+def _story_layouts(idml_path: Path, sids: Iterable[str]) -> Dict[str, dict]:
+    """{storyId IDML: layout} de las historias pedidas (las que no existen o no parsean se omiten)."""
+    out: Dict[str, dict] = {}
+    with zipfile.ZipFile(idml_path) as z:
+        names = set(z.namelist())
+        for sid in sids:
+            path = f"Stories/Story_{sid}.xml"
+            if path not in names:
+                continue
+            try:
+                out[sid] = _story_layout(z.read(path))
+            except ET.ParseError:
+                continue
+    return out
+
+
+_STORY_PATH = re.compile(r"Stories/Story_[A-Za-z0-9]+\.xml")
+MAX_STORY_XML = 2 * 1024 * 1024  # por historia
+MAX_STORIES_TOTAL = 16 * 1024 * 1024
+
+
+def patch_idml_stories(src: Path, dst: Path, stories: Dict[str, str]) -> set:
+    """Copia `src` en `dst` sustituyendo el XML de las historias dadas ({ruta: xml}).
+
+    Valida cada entrada (ruta `Stories/Story_<id>.xml` existente en el IDML, XML bien formado, sin DTD ni
+    entidades, tamaño acotado); lanza ValueError si algo no cuadra. Devuelve las etiquetas normalizadas
+    (norm_label) de las historias sustituidas.
+    """
+    total = 0
+    raw: Dict[str, bytes] = {}
+    for path, xml in stories.items():
+        if not isinstance(path, str) or not _STORY_PATH.fullmatch(path):
+            raise ValueError(f"Ruta de historia no válida: {path!r}")
+        if not isinstance(xml, str):
+            raise ValueError(f"XML no válido para {path}")
+        data = xml.encode("utf-8")
+        total += len(data)
+        if len(data) > MAX_STORY_XML or total > MAX_STORIES_TOTAL:
+            raise ValueError("Los XML de historias superan el tamaño permitido")
+        if b"<!DOCTYPE" in data or b"<!ENTITY" in data:
+            raise ValueError(f"{path}: no se admiten DTD ni entidades")
+        try:
+            root = ET.fromstring(data)
+        except ET.ParseError as exc:
+            raise ValueError(f"{path}: XML mal formado ({exc})")
+        if not any(_local(e.tag) == "Story" for e in root.iter()):
+            raise ValueError(f"{path}: no es una historia")
+        raw[path] = data
+    import copy
+    with zipfile.ZipFile(src) as zin:
+        names = set(zin.namelist())
+        missing = [p for p in raw if p not in names]
+        if missing:
+            raise ValueError(f"La historia {missing[0]} no existe en el IDML")
+        tmp = dst.with_suffix(".tmp")
+        with zipfile.ZipFile(tmp, "w") as zout:
+            for info in zin.infolist():  # mismo orden y compresión (mimetype primero y sin comprimir)
+                data = raw.get(info.filename)
+                zout.writestr(copy.copy(info), data if data is not None else zin.read(info.filename))
+    dst.unlink(missing_ok=True)  # puede ser un enlace duro al IDML del job base
+    tmp.replace(dst)
+    _, labels, _ = _idml_story_info(dst)
+    done = set()
+    for path in raw:
+        sid = path[len("Stories/Story_"):-len(".xml")]
+        if sid in labels:
+            done.add(norm_label(labels[sid]))
+    return done
+
+
+def refresh_state_for_patched(state: dict, idml_path: Path) -> None:
+    """Tras sustituir historias del IDML: actualiza en `state` (copia del análisis base) lo que depende de su texto
+    (texto de cada historia, sin invocar el CLI: es el mismo que lee DesignCraft del XML)."""
+    if "idml_info" not in state:
+        return
+    info = _idml_story_info(idml_path)
+    state["idml_info"] = info
+    got0, mapping = state.get("got0"), state.get("mapping")
+    if got0 is not None and mapping is not None:
+        got0 = dict(got0)
+        for sid, d in mapping.items():
+            if sid in info[2] and d in got0:
+                got0[d] = {**got0[d], "text": info[2][sid]}
+        state["got0"] = got0
+
+
 def _key(text: str) -> str:
     return re.sub(r"\W+", "", text or "")[:30]
 
@@ -483,7 +649,7 @@ def _collect_text_frames(items, out: Dict[int, dict], outer_bounds=None):
     for it in items:
         b = outer_bounds or it.get("bounds")
         if it.get("kind") == "<text frame>" and it.get("id") is not None:
-            out[it["id"]] = {"bounds": b, "story": it.get("story")}
+            out[it["id"]] = {"bounds": b, "story": it.get("story"), "columns": max(1, int(it.get("columns") or 1))}
         if it.get("children"):
             _collect_text_frames(it["children"], out, outer_bounds or it.get("bounds"))
 
@@ -508,7 +674,33 @@ def _byte_cut(text: str, offset: Optional[int]) -> tuple:
     return raw[:offset].decode("utf-8", "ignore"), raw[offset:].decode("utf-8", "ignore")
 
 
-def _fit_capacity(text: str, overset: Optional[int]) -> dict:
+def _byte_to_char(text: str, offset: Optional[int]) -> Optional[int]:
+    """Offset en BYTES UTF-8 -> índice en CARACTERES de `text` (None si no hay corte). Un offset que cae dentro de
+    un carácter multibyte se redondea hacia abajo; uno mayor que el texto da len(text)."""
+    if offset is None:
+        return None
+    raw = text.encode("utf-8")
+    return len(raw[:max(0, offset)].decode("utf-8", "ignore"))
+
+
+def _fixed_count(text: str, ranges: Optional[List[tuple]], limit: Optional[int] = None) -> tuple:
+    """(caracteres, palabras) de `text` que ocupan los rangos fijos (viñetas, marcadores de objetos anclados).
+    Los rangos son offsets en bytes UTF-8; solo cuentan los que empiezan antes de `limit` (y se recortan a él)."""
+    if not ranges:
+        return 0, 0
+    raw = text.encode("utf-8")
+    end = len(raw) if limit is None else min(limit, len(raw))
+    chars = words = 0
+    for a, b in ranges:
+        if a >= end:
+            continue
+        seg = raw[a:min(b, end)].decode("utf-8", "ignore")
+        chars += len(seg)
+        words += len(seg.split())
+    return chars, words
+
+
+def _fit_capacity(text: str, overset: Optional[int], fixed: Optional[List[tuple]] = None) -> dict:
     """Capacidad de un marco a partir del texto que cabe (hasta `overset`, offset en BYTES UTF-8).
 
     Criterio (el mismo que usa el frontend, utils/pageEditor.ts countText): caracteres = longitud
@@ -519,7 +711,9 @@ def _fit_capacity(text: str, overset: Optional[int]) -> dict:
     caracteres), por eso se cuenta sobre el texto recortado por bytes.
     """
     kept, _ = _byte_cut(text, overset)
-    return {"chars": len(kept.strip()), "words": _words(kept)}
+    # Capacidad EDITABLE: sin los caracteres fijos (viñetas, marcadores) que el usuario no escribe
+    fc, fw = _fixed_count(text, fixed, overset)
+    return {"chars": max(0, len(kept.strip()) - fc), "words": max(0, _words(kept) - fw)}
 
 
 def _png_size(path: Path):
@@ -555,6 +749,114 @@ _LABEL_PT = 11
 _LABEL_H = 20
 _BOX_PT = 8
 _PAGE_PAD = 2
+
+
+# --------------------------------------------------------------------------- #
+# Huecos al pie de columna (reglas de separación)
+# --------------------------------------------------------------------------- #
+PDFTOTEXT_BIN = os.environ.get("PDFTOTEXT_BIN", "pdftotext")
+GAP_MIN_LINES = 1  # avisar si el hueco es de al menos 1 línea
+_PAGE_RE = re.compile(r'<page width="([\d.]+)" height="([\d.]+)">')
+_LINE_RE = re.compile(r'<line xMin="([\d.\-]+)" yMin="([\d.\-]+)" xMax="([\d.\-]+)" yMax="([\d.\-]+)">')
+
+
+def _pdf_text_lines(pdf: Path, timeout: int = 20) -> Optional[List[List[tuple]]]:
+    """Líneas de texto de cada página del PDF ([(x0, y0, x1, y1)], en puntos, origen arriba-izquierda) con
+    `pdftotext -bbox-layout` (poppler-utils). None si no está instalado o falla: la función es accesoria."""
+    try:
+        proc = subprocess.run([PDFTOTEXT_BIN, "-bbox-layout", str(pdf), "-"], capture_output=True, text=True, timeout=timeout)
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as e:
+        logger.warning("pdftotext no disponible (%s): sin aviso de huecos", e)
+        return None
+    if proc.returncode != 0:
+        logger.warning("pdftotext falló: %s", proc.stderr.strip()[:200])
+        return None
+    pages: List[List[tuple]] = []
+    for chunk in proc.stdout.split("<page ")[1:]:
+        lines = [tuple(float(v) for v in m.groups()) for m in _LINE_RE.finditer("<page " + chunk)]
+        pages.append(lines)
+    return pages
+
+
+def column_gaps(pdf_lines: List[List[tuple]], pdf_pages: List[int], story_frames: Dict[int, List[int]],
+                frame_items: Dict[int, dict], sp_pages: List[dict], min_lines: int = GAP_MIN_LINES,
+                cols_out: Optional[List[dict]] = None) -> Dict[int, List[dict]]:
+    """Huecos al pie de columna causados por reglas de separación (conservar con siguiente, líneas juntas...).
+
+    Una columna de un marco de cuerpo (multicolumna o enlazado) con el texto terminado antes del pie, mientras la historia
+    continúa en la columna siguiente, deja un hueco. Geometría: las columnas son el marco partido en N partes iguales
+    (sin canaleta ni márgenes: DesignCraft no los da); el texto sale del PDF del render (líneas con su caja).
+    Cada línea se atribuye a la columna más pequeña (de cualquier historia) que contiene su centro, de modo que un
+    marco de texto superpuesto a otro no cuenta para el grande.
+    `pdf_pages[k]` es el índice plano de la página que ocupa la posición k del PDF.
+    Devuelve {id de historia DesignCraft: [{column, lines, frameId}]} solo para las historias analizadas; la columna
+    es el número (1-based) dentro de la historia (todas las de todos sus marcos, en orden de enlace).
+    `cols_out` (opcional) recibe las columnas con sus líneas ({story, n, frame, page, rect, lines}): lo usa "Cuadrar".
+    """
+    page_pos = {pg: k for k, pg in enumerate(pdf_pages)}
+    # columnas: (story, n_columna_en_la_historia, frameId, página, (x0, y0, x1, y1), área)
+    cols: List[dict] = []
+    for sid, fids in story_frames.items():
+        n = 0
+        for fid in fids:
+            fi = frame_items.get(fid)
+            if not fi or not fi.get("bounds"):
+                n += int(fi.get("columns", 1)) if fi else 1
+                continue
+            pg, rel = _page_of(fi["bounds"], sp_pages)
+            ncol = int(fi.get("columns", 1))
+            for c in range(ncol):
+                n += 1
+                if pg is None or pg not in page_pos or not rel:
+                    continue
+                x0, y0, x1, y1 = rel
+                w = (x1 - x0) / ncol
+                cols.append({"story": sid, "n": n, "frame": fid, "page": pg,
+                             "rect": (x0 + c * w, y0, x0 + (c + 1) * w, y1), "lines": []})
+    by_page: Dict[int, List[dict]] = {}
+    for c in cols:
+        by_page.setdefault(c["page"], []).append(c)
+    for pg, pcols in by_page.items():
+        lines = pdf_lines[page_pos[pg]] if page_pos[pg] < len(pdf_lines) else []
+        for ln in lines:
+            cx, cy = (ln[0] + ln[2]) / 2, (ln[1] + ln[3]) / 2
+            best = None
+            for c in pcols:
+                x0, y0, x1, y1 = c["rect"]
+                if x0 <= cx <= x1 and y0 - 2 <= cy <= y1 + 2:
+                    area = (x1 - x0) * (y1 - y0)
+                    if best is None or area < best[0]:
+                        best = (area, c)
+            if best:
+                best[1]["lines"].append(ln)
+    if cols_out is not None:
+        cols_out.extend(cols)
+    out: Dict[int, List[dict]] = {}
+    for sid in story_frames:
+        scols = sorted((c for c in cols if c["story"] == sid), key=lambda c: c["n"])
+        out[sid] = []
+        if len(scols) < 2:
+            continue
+        pitches = []
+        for c in scols:
+            ys = sorted(l[1] for l in c["lines"])
+            pitches += [b - a for a, b in zip(ys, ys[1:]) if 4 < b - a < 80]
+        story_pitch = statistics.median(pitches) if pitches else None
+        used = [i for i, c in enumerate(scols) if c["lines"]]
+        if not used:
+            continue
+        last_used = used[-1]
+        for i, c in enumerate(scols[:last_used]):
+            # columnas contiguas en la misma página o ya vistas: se mide la que tiene texto o está vacía antes de la última con texto
+            ys = sorted(l[1] for l in c["lines"])
+            local = [b - a for a, b in zip(ys, ys[1:]) if 4 < b - a < 80]
+            pitch = statistics.median(local) if len(local) >= 2 else (story_pitch or 12.0)
+            bottom = max((l[3] for l in c["lines"]), default=c["rect"][1])
+            gap = c["rect"][3] - bottom
+            lines_n = int(gap / pitch + 0.1) if gap >= pitch * 0.9 else 0
+            if lines_n >= min_lines:
+                out[sid].append({"column": c["n"], "lines": lines_n, "frameId": c["frame"]})
+    return out
 
 
 def _intersects(a, b) -> bool:
@@ -764,14 +1066,24 @@ def _probe_size(text: str, frame_ids: List[int], frame_items: Dict[int, dict]) -
     return max(800, 2 * len(text), min(PROBE_MAX_SIZE, int(area / 20)))
 
 
-def _probe_steps(pending: List[int], post_text: Dict[int, str], size: Dict[int, int]) -> List[tuple]:
-    """Comandos de sondeo: sustituye TODO el texto de cada historia por (texto actual + relleno) y lo lee."""
+def _probe_point(text: str, layout: Optional[dict]) -> tuple:
+    """(inicio, fin) en bytes UTF-8 del tramo que sustituye el sondeo. Con un tramo de cuerpo conocido el
+    relleno se INSERTA (inicio == fin) al final de ese tramo y hereda su estilo real (no el de una viñeta, de
+    un crédito ni de un objeto anclado). Sin tramo de cuerpo conocido, el relleno se añade al final del texto
+    (sustituyendo sus saltos finales)."""
+    if layout is not None and layout["body_end"] is not None and layout["text"] == text:
+        return layout["body_end"], layout["body_end"]
+    return len(text.rstrip("\r\n").encode("utf-8")), len(text.encode("utf-8"))
+
+
+def _probe_steps(pending: List[int], post_text: Dict[int, str], size: Dict[int, int],
+                 layouts: Optional[Dict[int, dict]] = None) -> List[tuple]:
+    """Comandos de sondeo: inserta el relleno en cada historia (ver `_probe_point`) y la lee."""
     steps: List[tuple] = []
     for d in pending:
-        base = post_text[d].rstrip("\r\n")
-        end = len(post_text[d].encode("utf-8"))
-        steps.append(("story.replaceRange", {"story": d, "start": 0, "end": end,
-                                             "text": base + " " + _filler_for(base, size[d])}))
+        start, end = _probe_point(post_text[d], (layouts or {}).get(d))
+        steps.append(("story.replaceRange", {"story": d, "start": start, "end": end,
+                                             "text": " " + _filler_for(post_text[d], size[d])}))
     for d in pending:
         steps.append(("story.get", {"story": d}))
     return steps
@@ -799,15 +1111,20 @@ def _convert_images(jobs: List[tuple]) -> None:
 def analyze(idml_path, images: Iterable = (), mode: str = "page", fill_threshold: float = 0.9,
             out_dir=None, texts: Optional[Dict[str, str]] = None, pdf: bool = True, marks: bool = True,
             pages: Optional[Iterable[int]] = None, scale: Optional[float] = None, fmt: str = "png",
-            state: Optional[dict] = None) -> dict:
+            state: Optional[dict] = None, styled_labels: Optional[Iterable[str]] = None,
+            gaps: bool = False) -> dict:
     """Renderiza el IDML y mide capacidad por historia etiquetada.
 
     images: rutas de archivos de imagen (se copian a <out_dir>/Links y se reenlazan por nombre).
     texts: {etiqueta: texto} opcional; sustituye el texto de esas historias antes de renderizar y medir.
+    styled_labels: etiquetas normalizadas (norm_label) cuyo texto YA está en el IDML con sus estilos reales
+      (se sustituyó su XML con patch_idml_stories): no se reaplican con replaceRange, pero cuentan como texto del usuario.
     pdf: exporta el PDF limpio (y el marcado si marks) en este análisis; si no, se genera bajo demanda (export_pdf).
     marks: dibuja la capa de marcas y exporta las páginas marcadas; si no, `png` queda vacío.
     pages: índices (0-based) de las páginas a renderizar; None = todas. Las demás salen con rendered=False.
     scale: escala del render (por defecto RENDER_SCALE); fmt: "png" o "webp".
+    gaps: calcula los huecos al pie de columna (frame["gaps"], ver column_gaps) con el PDF del render de las páginas
+      pedidas (+~0,25 s: un export PDF en la misma invocación y pdftotext).
     state: dict mutable que el llamador conserva entre análisis del MISMO IDML: guarda el inspect, el texto
       original de las historias, el casado de etiquetas y las capacidades medidas (por etiqueta + hash del
       texto), de modo que un refresco solo vuelve a medir las historias cuyo texto cambió. Se devuelve
@@ -903,7 +1220,9 @@ def analyze(idml_path, images: Iterable = (), mode: str = "page", fill_threshold
         relink_cmds.append(("object.fittingOptions", {"ids": fit_ids, "autoFit": True,
                            "fitting": "fillProportionally", "align": 4}))
         relink_cmds.append(("object.fit", {"mode": "fillProportionally", "ids": fit_ids}))
-    text_cmds: List[tuple] = _text_commands(labels, mapping, got0, texts, warnings) if texts else []
+    styled = {norm_label(x) for x in (styled_labels or ())}
+    plain = {k: v for k, v in (texts or {}).items() if norm_label(k) not in styled}
+    text_cmds: List[tuple] = _text_commands(labels, mapping, got0, plain, warnings) if plain else []
     prep_cmds = relink_cmds + text_cmds
     # texto de cada historia tras aplicar los del usuario (se predice: story.replaceRange lo guarda tal cual)
     post_text = {d: g.get("text", "") for d, g in got0.items()}
@@ -917,16 +1236,18 @@ def analyze(idml_path, images: Iterable = (), mode: str = "page", fill_threshold
         else:
             warnings.append(f"Historia etiquetada {lab} ({sid}) no encontrada en DesignCraft")
 
-    # 4) Capacidad: se sustituye TODO el texto del marco por (texto actual + relleno) en una sola
-    # operación, que es como se aplica el texto del usuario (comando story.replaceRange 0..fin);
-    # así el relleno hereda el mismo estilo que el texto real (añadirlo al final heredaba el de la
-    # última tirada: una leyenda con "z" y "Foto:" en otro estilo salía con el doble de capacidad).
+    # 4) Capacidad: el relleno se INSERTA al final del último tramo de cuerpo de la historia (sin viñetas
+    # de símbolos, crédito ni objetos anclados, según su XML), de modo que hereda el estilo real del texto
+    # (añadirlo al final de la historia heredaba el de la última tirada: una leyenda con "z" y "Foto:" en
+    # otro estilo salía con el doble de capacidad). La capacidad es la EDITABLE: sin los caracteres fijos
+    # (viñetas, marcadores) que el usuario no escribe. Si el texto de la historia no coincide con su XML
+    # (se aplicó con replaceRange), se mide como antes: relleno tras el texto.
     # La cifra es la medida con el texto ACTUAL (sus saltos de párrafo y su registro de mayúsculas
     # cuentan), por eso cambia al editarlo; ver _fit_capacity para el criterio de conteo.
     # Solo se mide lo que no está en caché (etiqueta + hash del texto): un refresco tras editar un
     # marco mide únicamente ese marco.
     cap: Dict[int, dict] = {}
-    wanted_keys = {norm_label(k) for k in (texts or {})}
+    wanted_keys = {norm_label(k) for k in (texts or {})} | styled
     user_stories = {d for lab, _, d in targets if norm_label(lab) in wanted_keys}
     # La clave ignora los saltos finales (el sondeo los descarta: `base` va sin ellos): el texto original de
     # DesignCraft termina en "\n" y el del usuario no, pero miden igual
@@ -939,6 +1260,21 @@ def analyze(idml_path, images: Iterable = (), mode: str = "page", fill_threshold
             # Texto de la plantilla (placeholder): su longitud de palabra no es la del español;
             # la capacidad de palabras sale de los caracteres con la razón del relleno español.
             cap[d]["words"] = max(1, round(raw["chars"] * _FILLER_WPC))
+
+    try:
+        lay_by_sid = _story_layouts(idml_path, [sid for _, sid, _ in targets])
+    except (zipfile.BadZipFile, KeyError, OSError) as e:  # accesorio: sin él se mide como antes
+        logger.warning("No se pudo leer la estructura de las historias: %s", e)
+        lay_by_sid = {}
+    layouts: Dict[int, dict] = {d: lay_by_sid[sid] for _, sid, d in targets if sid in lay_by_sid}
+
+    def fixed_before_probe(d: int) -> Optional[List[tuple]]:
+        """Rangos fijos (bytes) anteriores al punto de inserción del sondeo; None si el XML no describe el texto."""
+        lay = layouts.get(d)
+        if lay is None or lay["text"] != post_text[d]:
+            return None
+        start = _probe_point(post_text[d], lay)[0]
+        return [r for r in lay["fixed"] if r[0] < start]
 
     pending: List[int] = []
     for _, _, d in targets:
@@ -968,14 +1304,20 @@ def analyze(idml_path, images: Iterable = (), mode: str = "page", fill_threshold
             steps += [_Raw(["--page", i, "--export", dest / f"page-{i + 1:03d}.png"]) for i in want_pages]
         return steps
 
+    gap_pdf = out_dir / "_gaps.pdf"
+    gap_pdf.unlink(missing_ok=True)
+
     def main_pass(probe: List[int]):
         steps: list = list(prep_cmds)
         if pdf:
             steps.append(_Raw(["--export", pdf_clean]))
+        elif gaps:  # PDF solo de las páginas pedidas (1-based), para medir los huecos
+            opts = ["--pdf-options", json.dumps({"pages": ",".join(str(i + 1) for i in want_pages)})] if want_pages is not None else []
+            steps.append(_Raw(opts + ["--export", gap_pdf]))
         steps += export_pages(clean_dir)
         steps += getcmds
         if probe:
-            steps += _probe_steps(probe, post_text, size)
+            steps += _probe_steps(probe, post_text, size, layouts)
         return _run_steps(idml_path, steps)
 
     probed_inline = list(pending)
@@ -1007,7 +1349,7 @@ def analyze(idml_path, images: Iterable = (), mode: str = "page", fill_threshold
                 size[d] *= 2
                 todo.append(d)
             else:
-                store_cap(d, _fit_capacity(g["text"], g["overset"]))
+                store_cap(d, _fit_capacity(g["text"], g["overset"], fixed_before_probe(d)))
         attempts_left = PROBE_ATTEMPTS - 1
     else:
         todo = list(pending)
@@ -1017,7 +1359,7 @@ def analyze(idml_path, images: Iterable = (), mode: str = "page", fill_threshold
     for _ in range(attempts_left):
         if not pending:
             break
-        res, _ = _run_cli(idml_path, text_cmds + _probe_steps(pending, post_text, size))
+        res, _ = _run_cli(idml_path, text_cmds + _probe_steps(pending, post_text, size, layouts))
         pgets = [r for r in res if _is_story_get(r)][-len(pending):]
         nxt = []
         for k, d in enumerate(pending):
@@ -1026,7 +1368,7 @@ def analyze(idml_path, images: Iterable = (), mode: str = "page", fill_threshold
                 size[d] *= 2
                 nxt.append(d)
                 continue
-            store_cap(d, _fit_capacity(g["text"], g["overset"]))
+            store_cap(d, _fit_capacity(g["text"], g["overset"], fixed_before_probe(d)))
         pending = nxt
     for d in pending:
         warnings.append(f"No se pudo medir la capacidad de la historia {d} (el relleno no desbordó)")
@@ -1036,8 +1378,10 @@ def analyze(idml_path, images: Iterable = (), mode: str = "page", fill_threshold
     for lab, sid, d in targets:
         g = got[d]
         text = g.get("text", "")
-        chars = len(text.strip())
-        words = _words(text)
+        lay = layouts.get(d)
+        fc, fw = _fixed_count(text, lay["fixed"]) if lay is not None and lay["text"] == text else (0, 0)
+        chars = max(0, len(text.strip()) - fc)  # editables: sin viñetas ni marcadores fijos
+        words = max(0, _words(text) - fw)
         oc = g.get("oversetChars") or 0
         c = cap.get(d)
         if g.get("oversetChars"):
@@ -1066,6 +1410,7 @@ def analyze(idml_path, images: Iterable = (), mode: str = "page", fill_threshold
             "label": lab,
             "storyId": d,
             "frameIds": fids,
+            "columns": sum(int(frame_items[f].get("columns", 1)) for f in fids if f in frame_items),
             "page": first["page"],
             "bounds": first["bounds"],
             "rects": rects,
@@ -1075,9 +1420,31 @@ def analyze(idml_path, images: Iterable = (), mode: str = "page", fill_threshold
             "capacityWords": c["words"] if c else None,
             "oversetChars": oc,
             "oversetWords": ow,
+            # Texto compuesto por DesignCraft y punto de corte en CARACTERES de ese texto (None si cabe todo);
+            # el frontend lo alinea con el texto del redactor para resaltar lo que no cabe.
+            "composedText": text,
+            "oversetAt": _byte_to_char(text, g.get("overset")) if oc > 0 else None,
             "fillPct": fill,
             "status": status,
         })
+
+    # 6b) Huecos al pie de columna (con el PDF de este render; accesorio: nunca tumba el análisis)
+    if gaps:
+        try:
+            src = pdf_clean if pdf and pdf_clean.exists() else gap_pdf
+            pdf_lines = _pdf_text_lines(src) if src.exists() else None
+            if pdf_lines is not None:
+                all_pos = list(range(len(sp_pages)))
+                pdf_pages = all_pos if (pdf and src == pdf_clean) or want_pages is None else list(want_pages)
+                sf = {d: stories[d]["frames"] for _, _, d in targets}
+                found = column_gaps(pdf_lines, pdf_pages, sf, frame_items, sp_pages)
+                for fr in frames:
+                    fr["gaps"] = found.get(fr["storyId"], [])
+                    fr["gapPages"] = pdf_pages  # páginas analizadas: los huecos de otras páginas no se tocan
+        except Exception as e:  # noqa: BLE001
+            logger.warning("No se pudieron calcular los huecos de columna: %s", e)
+        finally:
+            gap_pdf.unlink(missing_ok=True)
 
     # 7) Versión marcada: marcas dibujadas dentro de la página (solo si se pidió) y script para el PDF
     # marcado bajo demanda

@@ -165,3 +165,50 @@
   transform: translateY(-1px);
   box-shadow: 0 2px 4px rgba(248, 113, 113, 0.2);
 }
+
+/* Salto de línea forzado (U+2028): el glifo de reemplazo se oculta y se muestra una marca "↵" gris */
+.monaco-linesep { color: transparent !important; }
+.monaco-linesep-mark {
+  color: #9ca3af;
+  font-weight: 700;
+  margin-left: 2px;
+  pointer-events: none;
+}
+
+.monaco-linesep-hint {
+  position: absolute;
+  right: 18px;
+  bottom: 6px;
+  font-size: 10px;
+  font-weight: 700;
+  color: #9ca3af;
+  background: rgba(255, 255, 255, 0.85);
+  padding: 1px 6px;
+  border-radius: 4px;
+  pointer-events: none;
+  z-index: 5;
+  max-width: calc(100% - 36px);
+  text-align: right;
+}
+
+/* ** sin pareja (advertencia) */
+.monaco-bold-unpaired {
+  background: rgba(245, 158, 11, 0.35);
+  border-bottom: 2px wavy #d97706;
+  border-radius: 2px;
+}
+
+/* Texto desbordado: desde el punto de corte hasta el final del bloque (+ marca roja en el margen) */
+.monaco-overset {
+  background: rgba(252, 165, 165, 0.55);
+  border-radius: 2px;
+}
+.monaco-overset-gutter {
+  background: #dc2626;
+  width: 4px !important;
+  margin-left: 3px;
+  border-radius: 2px;
+}
+.monaco-overset-approx {
+  opacity: 0.55;
+}

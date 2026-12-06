@@ -1,17 +1,23 @@
 import React, { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { ChevronLeft, ChevronRight, ZoomIn, ZoomOut, Eye, EyeOff, RefreshCw, Loader2, AlertCircle, CornerDownRight, ImagePlus, Replace, X, Maximize2, Camera, Crosshair } from 'lucide-react';
+import type { IntertitleRule } from '../utils/textMarkup';
+import { ChevronLeft, ChevronRight, ZoomIn, ZoomOut, Eye, EyeOff, RefreshCw, Loader2, AlertCircle, CornerDownRight, ImagePlus, Replace, X, Maximize2, Camera, Crosshair, AlignJustify } from 'lucide-react';
 import { AnalysisResult, FrameAnalysis, IDMLStory, UploadedImage } from '../types';
-import { assetUrl, previewTexts, analyzeIdml } from '../services/previewApi';
+import { assetUrl, previewTexts, analyzeIdml, copyfitStories } from '../services/previewApi';
+import { describeFit, type StoryFit } from '../utils/copyfit';
 import { getImageInfo } from '../utils/imageFit';
 import { normalizeTag } from '../utils/tagUtils';
+import { folioLabelSet } from '../utils/folio';
+import { handleLineBreakKey } from '../utils/domText';
 import type { AiConfig } from '../services/gemini';
 import { FramePanel, PanelCaption } from './FramePanel';
+import { OversetTextarea } from './OversetTextarea';
+import { oversetView, oversetTitle } from '../utils/overset';
 import {
-    REFRESH_DEBOUNCE_MS, RefreshCoordinator, classifyCount, isEditableFrame, isEditableLabel, sanitizePlainText, textsDiffer, textsForFrames,
-    CountState, PpiLevel, effectivePpi, classifyPpi, imageForLabel, imagesSignature, isImageRendered, isEstimated,
+    REFRESH_DEBOUNCE_MS, RefreshCoordinator, classifyCount, isLeyendaLabel, isEditableFrame, isEditableLabel, sanitizePlainText, textsDiffer, textsForFrames,
+    CountState, PpiLevel, effectivePpi, classifyPpi, imageForLabel, imagesSignature, isImageRendered, isEstimated, toDisplayText, fromDisplayText,
     PanelItemKind, PanelItem, buildReadingOrder, indexOfItem, stepItem, pairPhotoCaptions,
     PageBox, LastPick, boxKey, boxesAt, photoBoxAt, cycleSelect, describeItem, CYCLE_TOLERANCE_PX,
-    DraftStore, Debouncer, DebouncedSync, PageImgRec, mergePageImages, pickScale, pageNeedsRender,
+    DraftStore, Debouncer, DebouncedSync, PageImgRec, mergePageImages, pickScale, pageNeedsRender, gapLabel, mergeGaps,
 } from '../utils/pageEditor';
 
 /** Lo que el padre puede pedir al editor (p. ej. antes de cerrar, exportar o cambiar de modo). */
@@ -33,8 +39,20 @@ interface PageEditorProps {
     onTextsChange: (updates: Record<string, string>) => void;
     /** IDML actual (con los textos de las historias) para el re-análisis completo si el job del backend expiró; `texts` pisa los de las historias. */
     buildPayload: (texts?: Record<string, string>) => Promise<{ blob: Blob, images: Array<{ name: string, file: Blob }> }>;
+    /** XML de cada historia con el texto dado ({ruta: xml}, misma lógica que la exportación): lo que se envía al backend para renderizar con los estilos reales. */
+    buildStories?: (texts: Record<string, string>, opts?: { withFit?: boolean }) => Record<string, string>;
+    /** Ajustes de "Cuadrar" vigentes al abrir el editor (por etiqueta normalizada); se descartan solos si el texto cambió. */
+    initialFits?: Record<string, StoryFit>;
+    /** Cambian los ajustes de "Cuadrar" (alta, deshacer o descarte por edición): el padre los guarda para la exportación. */
+    onFitsChange?: (fits: Record<string, StoryFit>) => void;
     /** Nuevo análisis del backend con los textos y las imágenes (firma) enviados. */
     onAnalysis: (result: AnalysisResult, texts: Record<string, string>, imagesSig: string) => void;
+    /** Texto de ejemplo de la plantilla por etiqueta normalizada: guía gris de los marcos vacíos (nunca es contenido ni se envía). */
+    placeholders?: Record<string, string>;
+    /** Etiquetas (normalizadas) de marcos de un único párrafo con salto forzado: Intro inserta U+2028. */
+    forcedBreakLabels?: Set<string>;
+    /** Pide seleccionar el marco de texto con esa etiqueta (`nonce` distingue peticiones repetidas). */
+    focusRequest?: { label: string; nonce: number } | null;
     /** Fotos asignadas (mismo estado que la pestaña IMÁGENES): la de un marco es la que tiene su etiqueta como customName. */
     images?: UploadedImage[];
     /** Firma de las imágenes con las que se renderizó `analysis`. */
@@ -47,9 +65,10 @@ interface PageEditorProps {
     className?: string;
 }
 
-interface RectView { frame: FrameAnalysis; page: number; bounds: [number, number, number, number]; primary: boolean; key: string }
+interface RectView { frame: FrameAnalysis; page: number; bounds: [number, number, number, number]; primary: boolean; /** Último tramo de la historia (donde termina el texto que cabe: ahí va el marcador de desbordado). */ last: boolean; key: string }
 
 const STATE_STYLE: Record<CountState, { border: string; pill: string }> = {
+    empty: { border: 'border-gray-400', pill: 'bg-gray-500 text-white' },
     short: { border: 'border-amber-500', pill: 'bg-amber-500 text-gray-900' },
     fit: { border: 'border-green-600', pill: 'bg-green-600 text-white' },
     over: { border: 'border-red-600', pill: 'bg-red-600 text-white' },
@@ -202,12 +221,13 @@ const ContinuationBox = memo<{ r: RectView; pageW: number; pageH: number; target
 
 const TextBox = memo<{
     r: RectView; store: DraftStore; pageW: number; pageH: number; renderedText?: string; fillThreshold: number; fontPx: number;
-    hover: boolean; isSel: boolean; active: boolean; h: BoxHandlers;
-}>(({ r, store, pageW, pageH, renderedText, fillThreshold, fontPx, hover, isSel, active, h }) => {
+    hover: boolean; isSel: boolean; active: boolean; h: BoxHandlers; placeholder?: string; forcedBreak: boolean;
+}>(({ r, store, pageW, pageH, renderedText, fillThreshold, fontPx, hover, isSel, active, h, placeholder, forcedBreak }) => {
     const f = r.frame;
     const key = `text:${normalizeTag(f.label)}`;
     const text = useDraft(store, f.label);
-    const st = classifyCount(text, f.capacityChars, f.capacityWords, fillThreshold, isEstimated(text, renderedText));
+    const st = classifyCount(text, f.capacityChars, f.capacityWords, fillThreshold, isEstimated(text, renderedText), isLeyendaLabel(f.label));
+    const ov = useMemo(() => oversetView(f, text, renderedText, isLeyendaLabel(f.label)), [f, text, renderedText]);
     const style2 = STATE_STYLE[st.state];
     const dirty = st.estimated;
     const capTitle = st.estimated
@@ -223,17 +243,23 @@ const TextBox = memo<{
                 ${active ? 'ring-4 ring-indigo-500 ring-offset-1' : ''}`}
         >
             {isSel ? (
-                <textarea
-                    value={text}
-                    onChange={e => h.onChange(f.label, e.target.value)}
+                <OversetTextarea
+                    text={text}
+                    highlightFrom={ov?.from}
+                    approx={ov?.approx}
+                    wrapperClassName="w-full h-full bg-white/90"
+                    sharedClassName="p-1 leading-snug font-sans"
+                    onChange={e => h.onChange(f.label, fromDisplayText(e.target.value))}
+                    placeholder={placeholder}
                     spellCheck
                     lang="es"
                     aria-label={`Texto de ${f.label}`}
-                    title={`${f.label} · Esc deselecciona · Ctrl+clic (o repetir el clic) elige el marco de debajo · doble clic o Ctrl+Intro abre el panel`}
+                    title={`${f.label} · Esc deselecciona · Mayús+Intro: salto de línea dentro del párrafo (↵) · Ctrl+clic (o repetir el clic) elige el marco de debajo · doble clic o Ctrl+Intro abre el panel`}
                     data-edit-key={key}
                     onDoubleClick={() => h.openPanel('text', f.label)}
                     onMouseDown={e => { if (h.shouldCycleFromEditor(e)) { e.preventDefault(); h.skipNextClick(); h.pickAt(e); } }}
                     onKeyDown={e => {
+                        if (handleLineBreakKey(e, forcedBreak)) return;
                         if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); h.openPanel('text', f.label); }
                         else if (e.key === 'Escape') {
                             e.preventDefault();
@@ -241,11 +267,14 @@ const TextBox = memo<{
                             requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-focus-key="${key}"]`)?.focus());
                         }
                     }}
-                    className="pointer-events-auto block w-full h-full resize-none p-1 leading-snug font-sans outline-none overflow-auto bg-white/90 text-gray-900 caret-gray-900"
+                    className="pointer-events-auto h-full resize-none outline-none overflow-auto text-gray-900 caret-gray-900 placeholder:text-gray-400 placeholder:italic"
                     style={{ fontSize: `${fontPx}px` }}
                 />
             ) : dirty && text ? (
-                <div className="w-full h-full p-1 leading-snug font-sans overflow-hidden whitespace-pre-wrap bg-amber-50/80 text-gray-900" style={{ fontSize: `${fontPx}px` }}>{text}</div>
+                <div className="w-full h-full p-1 leading-snug font-sans overflow-hidden whitespace-pre-wrap bg-amber-50/80 text-gray-900" style={{ fontSize: `${fontPx}px` }}>{toDisplayText(text)}</div>
+            ) : !text && placeholder ? (
+                // Guía de la plantilla: gris claro e itálica; no es contenido (no está en la imagen ni se envía ni se cuenta)
+                <div data-testid="frame-placeholder" className="w-full h-full p-1 leading-snug font-sans overflow-hidden whitespace-pre-wrap bg-white/70 text-gray-400 italic select-none" style={{ fontSize: `${fontPx}px` }}>{placeholder}</div>
             ) : null}
             <button
                 type="button"
@@ -266,11 +295,38 @@ const TextBox = memo<{
                     {st.state === 'over' && (st.overChars > 0 ? ` · sobra ${fmt(st.overChars)}` : ` · sobran ${fmt(st.overWords)} pal`)}
                     {st.state === 'short' && st.capacityChars != null && ` · faltan ${fmt(Math.max(0, Math.ceil(st.capacityChars * fillThreshold) - st.chars))}`}
                     {st.state === 'fit' && ' · cabe'}
+                    {st.state === 'empty' && ' · vacío'}
                 </span>
+                {f.gaps?.map(g => (
+                    <span key={`${g.frameId}:${g.column}`} data-testid="gap-note" title="Hueco al pie de la columna: las reglas de separación (conservar con siguiente, líneas juntas...) dejaron espacio sin usar mientras la historia sigue en la columna siguiente"
+                        className="ml-1 px-1 py-0.5 rounded bg-amber-300 text-gray-900">{gapLabel(g)}</span>
+                ))}
             </button>
         </div>
     );
 });
+
+/** Marcador rojo "+" (como el puerto de salida con texto desbordado de InDesign) en la esquina inferior derecha del último marco de la historia. */
+const OversetMark = memo<{ r: RectView; store: DraftStore; pageW: number; pageH: number; renderedText?: string; h: BoxHandlers }>(
+    ({ r, store, pageW, pageH, renderedText, h }) => {
+        const f = r.frame;
+        const text = useDraft(store, f.label);
+        const ov = useMemo(() => oversetView(f, text, renderedText, isLeyendaLabel(f.label)), [f, text, renderedText]);
+        if (!ov) return null;
+        const title = oversetTitle(ov);
+        return (
+            <div style={cardStyleFor(r.bounds, pageW, pageH)} className="absolute z-40 pointer-events-none">
+                <button type="button" data-testid="overset-mark" data-overset-label={f.label}
+                    onClick={() => h.selectItem('text', f.label)}
+                    onMouseDown={e => e.preventDefault()}
+                    aria-label={`${f.label}: ${title}. Pulsa para abrir el marco`} title={title}
+                    className={`pointer-events-auto absolute right-0 bottom-0 translate-x-1/3 translate-y-1/3 w-[18px] h-[18px] flex items-center justify-center rounded-[3px] border-2 border-red-600 bg-white text-red-600 text-[15px] leading-none font-black shadow hover:bg-red-600 hover:text-white focus-visible:ring-2 focus-visible:ring-red-600 focus-visible:ring-offset-1 ${ov.approx ? 'opacity-60' : ''}`}>
+                    <span aria-hidden="true" className="-mt-px">+</span>
+                </button>
+            </div>
+        );
+    },
+);
 
 const TextTop = memo<{ r: RectView; pageW: number; pageH: number; h: BoxHandlers }>(({ r, pageW, pageH, h }) => (
     <div style={cardStyleFor(r.bounds, pageW, pageH)} className="absolute z-40 pointer-events-none">
@@ -321,16 +377,30 @@ const RefreshControls: React.FC<{
 // --------------------------------------------------------------------------- //
 
 const statusFor = (text: string, f: FrameAnalysis, renderedTexts: Record<string, string>, fillThreshold: number) =>
-    classifyCount(text, f.capacityChars, f.capacityWords, fillThreshold, isEstimated(text, renderedTextOf(renderedTexts, f.label)));
+    classifyCount(text, f.capacityChars, f.capacityWords, fillThreshold, isEstimated(text, renderedTextOf(renderedTexts, f.label)), isLeyendaLabel(f.label));
 
-type CommonPanelProps = Omit<React.ComponentProps<typeof FramePanel>, 'text' | 'onTextChange' | 'status' | 'photo' | 'ppi' | 'pxSize' | 'onPickPhoto' | 'onDropFile' | 'onRemovePhoto' | 'captions'>;
+type CommonPanelProps = Omit<React.ComponentProps<typeof FramePanel>, 'text' | 'overset' | 'onTextChange' | 'status' | 'photo' | 'ppi' | 'pxSize' | 'onPickPhoto' | 'onDropFile' | 'onRemovePhoto' | 'captions'>;
+
+interface FitControl {
+    ui: { busy?: boolean; message?: string; ok?: boolean } | undefined;
+    onFit: (label: string) => void;
+    onUndo: (label: string) => void;
+}
 
 const TextPanelHost: React.FC<{
     common: CommonPanelProps; frame: FrameAnalysis; store: DraftStore; renderedTexts: Record<string, string>;
-    onChange: (label: string, raw: string) => void;
-}> = ({ common, frame, store, renderedTexts, onChange }) => {
+    onChange: (label: string, raw: string) => void; placeholder?: string; forcedBreak?: boolean; intertitleRule?: IntertitleRule | null;
+    fitCtl?: FitControl;
+}> = ({ common, frame, store, renderedTexts, onChange, placeholder, forcedBreak, intertitleRule, fitCtl }) => {
     const text = useDraft(store, frame.label);
-    return <FramePanel {...common} text={text} onTextChange={t => onChange(frame.label, t)} status={statusFor(text, frame, renderedTexts, common.fillThreshold)} />;
+    useSyncExternalStore(store.subscribeAll, () => store.version); // el cuadre se descarta al editar
+    const hasFit = !!store.getFit(normalizeTag(frame.label));
+    const fit = fitCtl && (frame.columns ?? 0) >= 2 && !isLeyendaLabel(frame.label)
+        ? { busy: !!fitCtl.ui?.busy, hasFit, message: fitCtl.ui?.message, ok: fitCtl.ui?.ok, canRun: text.trim().length > 0,
+            onFit: () => fitCtl.onFit(frame.label), onUndo: () => fitCtl.onUndo(frame.label) }
+        : undefined;
+    return <FramePanel {...common} text={text} onTextChange={t => onChange(frame.label, t)} placeholder={placeholder} forcedBreak={forcedBreak} intertitleRule={intertitleRule} gaps={frame.gaps} fit={fit} status={statusFor(text, frame, renderedTexts, common.fillThreshold)}
+        overset={oversetView(frame, text, renderedTextOf(renderedTexts, frame.label), isLeyendaLabel(frame.label))} />;
 };
 
 const PhotoPanelHost: React.FC<{
@@ -338,12 +408,14 @@ const PhotoPanelHost: React.FC<{
     photo?: UploadedImage; ppi: number | null; pxSize?: { w: number; h: number } | null;
     captionFrames: Array<{ role: 'leyenda' | 'credito'; label: string; frame: FrameAnalysis }>;
     onChange: (label: string, raw: string) => void;
+    placeholders?: Record<string, string>; forcedBreakLabels?: Set<string>;
     onPickPhoto: () => void; onDropFile: (files: FileList | File[] | null | undefined) => void; onRemovePhoto: () => void;
-}> = ({ common, store, renderedTexts, photo, ppi, pxSize, captionFrames, onChange, onPickPhoto, onDropFile, onRemovePhoto }) => {
+}> = ({ common, store, renderedTexts, photo, ppi, pxSize, captionFrames, onChange, placeholders, forcedBreakLabels, onPickPhoto, onDropFile, onRemovePhoto }) => {
     useSyncExternalStore(store.subscribeAll, () => store.version); // las leyendas se escriben aquí
     const captions: PanelCaption[] = captionFrames.map(c => {
         const text = store.get(normalizeTag(c.frame.label));
-        return { role: c.role, label: c.label, text, status: statusFor(text, c.frame, renderedTexts, common.fillThreshold), onChange: (t: string) => onChange(c.frame.label, t) };
+        const key = normalizeTag(c.frame.label);
+        return { role: c.role, label: c.label, text, placeholder: placeholders?.[key], forcedBreak: forcedBreakLabels?.has(key), status: statusFor(text, c.frame, renderedTexts, common.fillThreshold), overset: oversetView(c.frame, text, renderedTextOf(renderedTexts, c.frame.label), isLeyendaLabel(c.frame.label)), onChange: (t: string) => onChange(c.frame.label, t) };
     });
     return <FramePanel {...common} text="" onTextChange={() => {}} status={classifyCount('', null, null)} photo={photo} ppi={ppi} pxSize={pxSize}
         onPickPhoto={onPickPhoto} onDropFile={onDropFile} onRemovePhoto={onRemovePhoto} captions={captions} />;
@@ -354,7 +426,7 @@ const PhotoPanelHost: React.FC<{
 // --------------------------------------------------------------------------- //
 
 export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function PageEditor({
-    analysis, stories, renderedTexts, onTextsChange, buildPayload, onAnalysis, images = [], renderedImagesSig = '',
+    analysis, stories, renderedTexts, onTextsChange, buildPayload, buildStories, initialFits, onFitsChange, onAnalysis, placeholders, forcedBreakLabels, focusRequest, images = [], renderedImagesSig = '',
     onAssignImage, onRemoveImage, aiConfig, fillThreshold = 0.9, className = '',
 }, ref) {
     const [pageIdx, setPageIdx] = useState(0);
@@ -397,12 +469,23 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
         return () => mq.removeEventListener('change', on);
     }, []);
 
-    const editableFrames = useMemo(() => analysis.frames.filter(isEditableFrame), [analysis.frames]);
+    // FOLIO/FECHA los rellena la función Folio (no el editor): no se editan ni se cuentan como vacíos
+    const folioLabels = useMemo(() => folioLabelSet(stories), [stories]);
+    /** Regla de intertítulos automáticos por etiqueta normalizada (sale del GREP de la plantilla; ver utils/textMarkup). */
+    const interMax = useMemo(() => {
+        const m = new Map<string, IntertitleRule>();
+        for (const s of stories) { const k = normalizeTag(s.scriptLabel); if (k && s.intertitleRule && !m.has(k)) m.set(k, s.intertitleRule); }
+        return m;
+    }, [stories]);
+    const editableFrames = useMemo(() => analysis.frames.filter(f => isEditableFrame(f) && !folioLabels.has(normalizeTag(f.label))), [analysis.frames, folioLabels]);
     const photoRects = useMemo(() => (onAssignImage ? (analysis.images ?? []) : []).filter(r => isEditableLabel(r.label)), [analysis.images, onAssignImage]);
     const order = useMemo(() => buildReadingOrder(editableFrames, photoRects), [editableFrames, photoRects]);
 
     // Borradores locales (fuera del estado de React): el usuario escribe aquí y se propaga hacia arriba con debounce
-    const [store] = useState(() => new DraftStore(toDrafts(analysis.frames, stories)));
+    const [store] = useState(() => new DraftStore(toDrafts(analysis.frames, stories), initialFits));
+    const onFitsChangeRef = useRef(onFitsChange);
+    onFitsChangeRef.current = onFitsChange;
+    store.onFitsChange = fits => onFitsChangeRef.current?.(fits);
     useEffect(() => {
         // Etiquetas nuevas (p. ej. tras un re-análisis) toman el texto de las historias; las existentes no se pisan
         store.seedMissing(toDrafts(editableFrames, stories));
@@ -414,6 +497,8 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
     analysisRef.current = analysis;
     const payloadRef = useRef(buildPayload);
     payloadRef.current = buildPayload;
+    const storiesXmlRef = useRef(buildStories);
+    storiesXmlRef.current = buildStories;
     const onAnalysisRef = useRef(onAnalysis);
     onAnalysisRef.current = onAnalysis;
     const onTextsChangeRef = useRef(onTextsChange);
@@ -463,6 +548,7 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
 
     // Imagen de cada página: el refresco solo renderiza la visible; las demás quedan desactualizadas hasta que se navega a ellas
     const verRef = useRef(0);
+    const renderedFitsSig = useRef(JSON.stringify(store.fitsSnapshot()));
     const imgsRef = useRef<Record<number, PageImgRec>>({});
     const seenAnalysis = useRef<AnalysisResult | null>(null);
     if (seenAnalysis.current !== analysis) {
@@ -497,11 +583,13 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
                 if (signal.aborted) return;
                 result = await analyzeIdml(blob, files, 'page', 0.9, signal, render);
             } else {
-                result = await previewTexts(analysisRef.current.jobId, sent, () => payloadRef.current(sent), { signal, render });
+                result = await previewTexts(analysisRef.current.jobId, sent, () => payloadRef.current(sent), { signal, render, stories: storiesXmlRef.current?.(sent) });
             }
             if (!coord.isCurrent(id)) return;
-            if (textsDiffer(sent, renderedTextsRef.current) || sentSig !== renderedSigRef.current) verRef.current++;
-            onAnalysisRef.current(result, sent, sentSig);
+            const fitsSig = JSON.stringify(store.fitsSnapshot());
+            if (textsDiffer(sent, renderedTextsRef.current) || sentSig !== renderedSigRef.current || fitsSig !== renderedFitsSig.current) verRef.current++;
+            renderedFitsSig.current = fitsSig;
+            onAnalysisRef.current({ ...result, frames: mergeGaps(analysisRef.current.frames, result.frames) }, sent, sentSig);
         } catch (err: any) {
             if (!coord.isCurrent(id) || err?.name === 'AbortError') return;
             lastReq.current = renderedTextsRef.current;
@@ -509,7 +597,7 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
         } finally {
             if (coord.isCurrent(id)) setRefreshing(false);
         }
-    }, [coord, currentTexts, refreshTimer, sync]);
+    }, [coord, currentTexts, refreshTimer, store, sync]);
     refreshRef.current = refresh;
 
     /** Cambio de marco / cierre del panel: si hay texto sin renderizar se pide ya, sin esperar al debounce. */
@@ -600,11 +688,17 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
             ? f.rects
             : (f.bounds ? [{ frameId: f.frameIds[0], page: f.page, bounds: f.bounds }] : []);
         const primaryIdx = rects.findIndex(r => r.page != null && r.bounds);
+        const lastIdx = rects.length - 1 - [...rects].reverse().findIndex(r => r.page != null && r.bounds);
         return rects.flatMap((r, i): RectView[] => (r.page != null && r.bounds)
-            ? [{ frame: f, bounds: r.bounds, page: r.page, primary: i === primaryIdx, key: `${f.label}-${r.frameId}-${i}` }]
+            ? [{ frame: f, bounds: r.bounds, page: r.page, primary: i === primaryIdx, last: i === lastIdx, key: `${f.label}-${r.frameId}-${i}` }]
             : []);
     }), [editableFrames]);
     const onPage = useMemo(() => allRects.filter(r => r.page === page?.index), [allRects, page?.index]);
+    /** Historias de cuerpo de varias columnas (o enlazadas) cuyo primer tramo está en esta página: las que "Cuadrar página" ajusta. */
+    const pageFitLabels = useMemo(() => {
+        const seen = new Set<string>();
+        return onPage.filter(r => r.primary && (r.frame.columns ?? 0) >= 2 && !isLeyendaLabel(r.frame.label) && !seen.has(r.frame.label) && !!seen.add(r.frame.label)).map(r => r.frame.label);
+    }, [onPage]);
     const imageRects = useMemo(() => photoRects.filter(r => r.page === page?.index), [photoRects, page?.index]);
     const primaryPageOf = useCallback((label: string): number | null =>
         allRects.find(r => r.frame.label === label && r.primary)?.page ?? null, [allRects]);
@@ -710,6 +804,57 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
         refreshTimer.trigger();
     }, [store, sync, refreshTimer]);
 
+    // "Cuadrar": microajuste de tracking por párrafo calculado en el backend (sin IA); vale para el texto actual de cada historia
+    const [fitUi, setFitUi] = useState<Record<string, { busy?: boolean; message?: string; ok?: boolean }>>({});
+    const fitting = Object.values(fitUi).some(v => v.busy);
+    const fitFrames = useCallback(async (labels: string[]) => {
+        const build = storiesXmlRef.current;
+        if (!build || labels.length === 0) return;
+        sync.flush();
+        const texts = currentTexts();
+        const keys = labels.map(l => normalizeTag(l));
+        const base = build(texts, { withFit: false });
+        const pathOf: Record<string, string> = {};
+        labels.forEach((l, i) => { const p = Object.keys(build({ [l]: texts[l] ?? '' }, { withFit: false }))[0]; if (p) pathOf[keys[i]] = p; });
+        setFitUi(cur => ({ ...cur, ...Object.fromEntries(keys.map(k => [k, { busy: true }])) }));
+        try {
+            const res = await copyfitStories(analysisRef.current.jobId, base, Object.values(pathOf));
+            let changed = false;
+            const next: Record<string, { message?: string; ok?: boolean }> = {};
+            for (const k of keys) {
+                const r = pathOf[k] ? res[pathOf[k]] : undefined;
+                if (!r) { next[k] = { message: 'No se pudo cuadrar esta historia.', ok: false }; continue; }
+                if (r.applied) {
+                    store.setFit(k, Object.fromEntries(Object.entries(r.tracking).map(([i, v]) => [Number(i), v])), r.message);
+                    changed = true;
+                }
+                const d = describeFit(r);
+                next[k] = { message: d.text, ok: d.ok };
+            }
+            setFitUi(cur => ({ ...cur, ...Object.fromEntries(keys.map(k => [k, next[k]])) }));
+            if (changed) await refreshRef.current(); // el render y la exportación llevan el tracking elegido
+        } catch (err: any) {
+            const msg = err?.status === 410 ? 'El análisis expiró: pulsa «Actualizar vista» y vuelve a intentarlo.' : (err?.message || 'No se pudo cuadrar');
+            setFitUi(cur => ({ ...cur, ...Object.fromEntries(keys.map(k => [k, { message: msg, ok: false }])) }));
+        }
+    }, [currentTexts, store, sync]);
+    const undoFit = useCallback((label: string) => {
+        const k = normalizeTag(label);
+        store.setFit(k, null);
+        setFitUi(cur => ({ ...cur, [k]: { message: 'Cuadre deshecho: el tracking vuelve al del estilo.', ok: true } }));
+        refreshRef.current();
+    }, [store]);
+    // Un texto que cambia invalida el cuadre (lo descarta el DraftStore): el mensaje de resultado ya no aplica
+    useEffect(() => store.subscribeAll(() => {
+        setFitUi(cur => {
+            const stale = Object.keys(cur).filter(k => cur[k].ok && !cur[k].busy && !store.getFit(k) && /^Cuadrado/.test(cur[k].message ?? ''));
+            if (stale.length === 0) return cur;
+            const n = { ...cur };
+            for (const k of stale) delete n[k];
+            return n;
+        });
+    }), [store]);
+
     const handlers = useMemo<BoxHandlers>(() => ({
         onChange: handleChange,
         openPanel,
@@ -753,6 +898,12 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
         selectItem(item.kind, item.label);
         lastPick.current = null;
     };
+    // Petición externa (p. ej. desde el aviso de marcos vacíos al exportar): seleccionar ese marco de texto
+    const goToRef = useRef(goTo);
+    goToRef.current = goTo;
+    useEffect(() => {
+        if (focusRequest) goToRef.current(`text:${normalizeTag(focusRequest.label)}`);
+    }, [focusRequest?.nonce, order.length]); // eslint-disable-line react-hooks/exhaustive-deps
     const pageNumberOf = (pg: number | null) => {
         if (pg == null) return null;
         const i = analysis.pages.findIndex(p => p.index === pg);
@@ -800,7 +951,10 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
         if (item.kind === 'text') {
             const f = editableFrames.find(x => normalizeTag(x.label) === normalizeTag(item.label));
             if (!f) return null;
-            return <TextPanelHost common={common} frame={f} store={store} renderedTexts={renderedTexts} onChange={handleChange} />;
+            const k = normalizeTag(f.label);
+            return <TextPanelHost common={common} frame={f} store={store} renderedTexts={renderedTexts} onChange={handleChange}
+                placeholder={placeholders?.[k]} forcedBreak={forcedBreakLabels?.has(k)} intertitleRule={interMax.get(k) ?? null}
+                fitCtl={buildStories ? { ui: fitUi[k], onFit: l => fitFrames([l]), onUndo: undoFit } : undefined} />;
         }
         const rect = photoRects.find(r => normalizeTag(r.label) === normalizeTag(item.label));
         if (!rect) return null;
@@ -813,7 +967,7 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
             return f ? [{ role: c.role, label: c.label, frame: f }] : [];
         });
         return <PhotoPanelHost common={common} store={store} renderedTexts={renderedTexts} photo={photo} ppi={ppi} pxSize={px} captionFrames={captionFrames}
-            onChange={handleChange} onPickPhoto={() => pickPhoto(rect.label)} onDropFile={files => takeFile(rect.label, files)}
+            onChange={handleChange} placeholders={placeholders} forcedBreakLabels={forcedBreakLabels} onPickPhoto={() => pickPhoto(rect.label)} onDropFile={files => takeFile(rect.label, files)}
             onRemovePhoto={() => onRemoveImage?.(rect.label)} />;
     };
 
@@ -856,6 +1010,14 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
                 <div className="flex items-center gap-3">
                     {notice && (
                         <span className="flex items-center gap-1.5 text-xs font-bold text-amber-700" role="alert"><AlertCircle size={13} /> {notice}</span>
+                    )}
+                    {buildStories && pageFitLabels.length > 0 && (
+                        <button onClick={() => fitFrames(pageFitLabels)} disabled={fitting || refreshing}
+                            className="px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 bg-white border border-gray-300 text-indigo-700 hover:bg-gray-50 disabled:opacity-50 transition-all active:scale-95"
+                            title="Microajusta el tracking de los párrafos de cuerpo de las notas de varias columnas de esta página para quitar huecos al pie de columna y reducir el texto sobrante (sin IA, sin cambiar el texto ni el cuerpo)"
+                            data-testid="fit-page">
+                            {fitting ? <Loader2 size={13} className="animate-spin" /> : <AlignJustify size={13} />} Cuadrar página
+                        </button>
                     )}
                     <RefreshControls store={store} computePending={computePending} refreshing={refreshing} error={error} pageStale={pageStale}
                         onRefresh={refresh} renderedTexts={renderedTexts} renderedImagesSig={renderedImagesSig} imagesSig={imagesSig} />
@@ -923,7 +1085,8 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
                         return (
                             <TextBox key={r.key} r={r} store={store} pageW={page.width} pageH={page.height}
                                 renderedText={renderedTextOf(renderedTexts, f.label)} fillThreshold={fillThreshold} fontPx={fontPx}
-                                hover={hover} isSel={isSel} active={panel?.kind === 'text' && panelLabelKey === normalizeTag(f.label)} h={handlers} />
+                                hover={hover} isSel={isSel} active={panel?.kind === 'text' && panelLabelKey === normalizeTag(f.label)} h={handlers}
+                                placeholder={placeholders?.[normalizeTag(f.label)]} forcedBreak={!!forcedBreakLabels?.has(normalizeTag(f.label))} />
                         );
                     })}
 
@@ -941,6 +1104,10 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
                     {onAssignImage && imageRects.map(r => (
                         <PhotoTop key={`top-${r.label}-${r.frameId}`} r={r} pageW={page.width} pageH={page.height}
                             photo={imageForLabel(images, r.label)} isSel={selectedKey === `photo:${normalizeTag(r.label)}`} h={handlers} />
+                    ))}
+                    {onPage.filter(r => r.last).map(r => (
+                        <OversetMark key={`ov-${r.key}`} r={r} store={store} pageW={page.width} pageH={page.height}
+                            renderedText={renderedTextOf(renderedTexts, r.frame.label)} h={handlers} />
                     ))}
                     {selected?.kind === 'text' && onPage.filter(r => r.primary && normalizeTag(r.frame.label) === normalizeTag(selected.label)).map(r => (
                         <TextTop key={`top-${r.key}`} r={r} pageW={page.width} pageH={page.height} h={handlers} />

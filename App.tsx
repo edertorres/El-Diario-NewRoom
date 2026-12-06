@@ -39,6 +39,8 @@ const App = () => {
   });
   const [templateName, setTemplateName] = useState<string>("");
   const [templateCategory, setTemplateCategory] = useState<string>("");
+  // Tras cargar una plantilla (local, Drive, Nextcloud, .designcraft) el mapeador abre directo "Escribir en la página"
+  const [autoOpenWrite, setAutoOpenWrite] = useState(false);
 
   // Persistir batchText
   useEffect(() => {
@@ -101,6 +103,7 @@ const App = () => {
       const result = await idmlEngine.loadFile(source);
       setStories(result.stories);
       setSpreads(result.spreads);
+      setAutoOpenWrite(true);
       setMode(AppMode.MAPPING);
     } catch (err) {
       setError(isDesigncraft
@@ -144,6 +147,7 @@ const App = () => {
     const mock = idmlEngine.loadMock();
     setStories(mock.stories);
     setSpreads(mock.spreads);
+    setAutoOpenWrite(false);
     setMode(AppMode.MAPPING);
   };
 
@@ -167,6 +171,7 @@ const App = () => {
     setTemplateCategory(selectedCategoryName);
     setImagesFolderId(folderId);
     setShowTemplateGallery(false);
+    setAutoOpenWrite(true);
     setMode(AppMode.MAPPING);
   };
 
@@ -374,6 +379,7 @@ const App = () => {
             templateName={templateName}
             templateCategory={templateCategory}
             onResetTemplate={() => setMode(AppMode.UPLOAD)}
+            autoOpenWrite={autoOpenWrite}
           />
         )}
       </main>

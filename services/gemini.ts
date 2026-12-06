@@ -64,6 +64,7 @@ export const rewriteContent = async (
     INSTRUCCIONES ESPECÍFICAS: ${instructions}
     
     RESTRICCIÓN CRÍTICA: Mantén una extensión de caracteres similar al original (${targetChars && targetChars > 0 ? targetChars : text.length} caracteres aprox) para evitar desbordamientos del marco.
+    CONSERVA TAL CUAL el marcado del texto original: **negrita**, las líneas que empiezan por "=" (intertítulo) o "\\" (no es intertítulo) y "@@" (crédito de foto). No añadas otro marcado.
     Devuelve ÚNICAMENTE el texto reescrito final.
   `;
 

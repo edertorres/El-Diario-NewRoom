@@ -1,5 +1,8 @@
 import { getImageInfo, boundsOfAnchors, computeFillProportionally, ImageInfo } from '../utils/imageFit';
-import { applyFolio, readFolio, FolioValues } from '../utils/folio';
+import { applyFolio, readFolio, isFolioStoryXml, FolioValues } from '../utils/folio';
+import { parseMarkup, detectIntertitleRule, matchesIntertitleRule, styleLastName, avoidRunt, isRuntBodyStory, splitRuns, trimRuns, runsText, type Run } from '../utils/textMarkup';
+import { getAvoidRunts } from '../utils/typography';
+import { applyTrackingToXml, fitMatches, type StoryFit } from '../utils/copyfit';
 import { IDMLSpread, IDMLStory, TextFrame, ImageFrame, IDMLParagraph, IDMLCharacterRange, IDMLPage, GenericFrame } from '../types';
 
 const parser = typeof DOMParser !== 'undefined' ? new DOMParser() : null;
@@ -114,6 +117,7 @@ export class IDMLEngine {
       this.stories.clear();
       this.spreads.clear();
       this.styles = {};
+      this.fits = {}; // los ajustes de "Cuadrar" son de la plantilla anterior
       this.fonts = [];
       this.swatches = [];
 
@@ -151,6 +155,9 @@ export class IDMLEngine {
       }
 
       await this.extractMetadata(zipContent);
+      for (const st of processedStories) {
+        st.intertitleRule = detectIntertitleRule(this.styles, this.dominantParagraphStyle(st.paragraphs));
+      }
 
       return {
         stories: processedStories.sort((a, b) => (a.scriptLabel ? -1 : 1)),
@@ -196,7 +203,11 @@ export class IDMLEngine {
             type: 'paragraph',
             name: name || self,
             self: self,
-            attributes: extractStyleAttrs(style)
+            attributes: extractStyleAttrs(style),
+            grep: Array.from(style.getElementsByTagName("ListItem")).map((li: Element) => ({
+              charStyle: li.getElementsByTagName("AppliedCharacterStyle")[0]?.textContent || '',
+              expr: li.getElementsByTagName("GrepExpression")[0]?.textContent || ''
+            })).filter(g => g.charStyle && g.expr)
           };
           if (name) this.styles[name] = this.styles[self];
         }
@@ -767,32 +778,134 @@ export class IDMLEngine {
     return false;
   }
 
-  private parseTextWithIntertitles(text: string): Array<{ type: 'normal' | 'intertitle', text: string }> {
-    const segments: Array<{ type: 'normal' | 'intertitle', text: string }> = [];
-    const intertitleRegex = /\*\*([^*]+)\*\*/g;
-    let lastIndex = 0;
-    let match;
-    while ((match = intertitleRegex.exec(text)) !== null) {
-      if (match.index > lastIndex) {
-        segments.push({ type: 'normal', text: text.slice(lastIndex, match.index) });
+  /** Tramo de cuerpo de un párrafo: el de texto más largo que no sea de símbolos ni lleve objetos anclados (null si no hay). */
+  private pickBodyRange(pRange: Element): Element | null {
+    let best: Element | null = null;
+    let bestLen = 0;
+    for (const csr of Array.from(pRange.getElementsByTagName('CharacterStyleRange')) as Element[]) {
+      const kids = Array.from(csr.childNodes).filter(n => n.nodeType === 1) as Element[];
+      if (kids.some(k => !['properties', 'content', 'br'].includes(this.getLocalName(k)))) continue; // objeto anclado
+      const font = csr.getAttribute('AppliedFont') || csr.getElementsByTagName('AppliedFont')[0]?.textContent || '';
+      if (font.toLowerCase().includes('zapfdingbats')) continue;
+      const text = kids.filter(k => this.getLocalName(k) === 'content').map(k => k.textContent || '').join('').trim();
+      if (text.length > bestLen) { best = csr; bestLen = text.length; }
+    }
+    return best;
+  }
+
+  /** Interruptor de "evitar líneas cortas" (por defecto el ajuste guardado; los tests pueden forzarlo). */
+  public avoidRuntsOverride: boolean | null = null;
+
+  /** Estilo de párrafo de cuerpo de una historia: el que domina en el texto (más caracteres), no un nombre fijo. */
+  private dominantParagraphStyle(paragraphs: IDMLParagraph[] | undefined): string | null {
+    const weight = new Map<string, number>();
+    for (const p of paragraphs ?? []) {
+      if (!p.appliedStyle) continue;
+      const n = p.characterRanges.reduce((a, r) => a + (r.content?.replace(/\s+/g, '').length ?? 0), 0);
+      weight.set(p.appliedStyle, (weight.get(p.appliedStyle) ?? 0) + n);
+    }
+    let best: string | null = null, bestN = -1;
+    for (const [k, n] of weight) if (n > bestN) { best = k; bestN = n; }
+    return best;
+  }
+
+  /**
+   * Pone un tramo en negrita con `FontStyle` local en la variante negrita de la fuente del tramo (la familia la sigue
+   * dando el estilo de párrafo): "Bold", o "Bold Italic" si el tramo/estilo es cursiva; si ya es Bold/Black/Heavy no
+   * se toca. DesignCraft resuelve FontStyle contra las fuentes instaladas de la familia (Heuristica, Playfair
+   * Display, Source Sans 3... traen Bold). No depende de nombres de estilo de carácter.
+   */
+  private applyBold(range: Element, pRange: Element | null): void {
+    let fs = range.getAttribute('FontStyle') || '';
+    if (!fs && pRange) {
+      const ps: any = this.styles[pRange.getAttribute('AppliedParagraphStyle') || ''];
+      fs = ps?.attributes?.FontStyle || '';
+    }
+    if (/bold|black|heavy/i.test(fs)) return;
+    range.setAttribute('FontStyle', /italic|oblique/i.test(fs) ? 'Bold Italic' : 'Bold');
+  }
+
+  /** Atributos efectivos de un estilo de párrafo siguiendo BasedOn (el propio gana). */
+  private paragraphStyleAttrs(self: string): Record<string, string> {
+    const chain: Array<Record<string, string>> = [];
+    let cur: any = this.styles[self];
+    for (let i = 0; cur && i < 6; i++) {
+      chain.push(cur.attributes || {});
+      const base = (cur.attributes || {}).BasedOn;
+      cur = base && base !== self && this.styles[base] && this.styles[base].type === 'paragraph' ? this.styles[base] : null;
+    }
+    return Object.assign({}, ...chain.reverse());
+  }
+
+  /**
+   * Anula localmente en un tramo el formato del estilo de carácter que el GREP del estilo de párrafo de cuerpo aplica
+   * a las líneas que cumplen la regla de intertítulo (p. ej. `^.{1,40}$` -> X): el tramo recibe como formato local el
+   * valor que tiene el estilo de párrafo (o el valor por defecto) para cada atributo que el estilo de carácter cambia,
+   * de modo que una línea que NO es intertítulo (escapada con "\\") se ve como cuerpo. El formato local gana sobre el
+   * GREP (verificado en DesignCraft).
+   */
+  private neutralizeGrepStyles(doc: Document, range: Element, paragraphStyle: string, visible: string): void {
+    const ps: any = this.styles[paragraphStyle];
+    // solo los GREP de línea entera que alcanzan a este párrafo
+    const greps: Array<{ charStyle: string; expr: string }> = ((ps?.grep || []) as Array<{ charStyle: string; expr: string }>).filter(g =>
+      matchesIntertitleRule(visible, { expr: g.expr.trim(), charStyle: g.charStyle, max: null }) && /^\^/.test(g.expr.trim()));
+    if (!greps.length) return;
+    const pAttrs = this.paragraphStyleAttrs(paragraphStyle);
+    const defaults: Record<string, string> = {
+      FontStyle: 'Regular', Capitalization: 'Normal', FillColor: 'Color/Black', FillTint: '100', Tracking: '0',
+      Underline: 'false', StrikeThru: 'false', Position: 'Normal', BaselineShift: '0', HorizontalScale: '100', VerticalScale: '100',
+      KerningValue: '0', Skew: '0', OTFFigureStyle: 'Default', Ligatures: 'true',
+    };
+    const attrKeys = Object.keys(defaults).concat(['PointSize']);
+    let props = range.getElementsByTagName('Properties')[0] as Element | undefined;
+    const setProp = (name: string, type: string, value: string) => {
+      if (!props) { props = doc.createElement('Properties'); range.insertBefore(props, range.firstChild); }
+      Array.from(props.getElementsByTagName(name)).forEach(e => props!.removeChild(e));
+      const el = doc.createElement(name);
+      el.setAttribute('type', type);
+      el.textContent = value;
+      props.appendChild(el);
+    };
+    for (const g of greps) {
+      const cs: any = this.styles[g.charStyle] || Object.values(this.styles).find((x: any) => x?.type === 'character' && x.self === g.charStyle);
+      const ca: Record<string, string> = cs?.attributes || {};
+      for (const k of attrKeys) {
+        if (!(k in ca)) continue;
+        if (range.hasAttribute(k)) continue; // formato local previo del cuerpo: se respeta
+        const v = pAttrs[k] ?? defaults[k];
+        if (v != null) range.setAttribute(k, v);
       }
-      segments.push({ type: 'intertitle', text: match[1] });
-      lastIndex = match.index + match[0].length;
+      if (ca.AppliedFont) setProp('AppliedFont', 'string', pAttrs.AppliedFont || (ps?.attributes?.AppliedFont) || 'Minion Pro');
+      if (ca.Leading) {
+        const l = pAttrs.Leading;
+        if (l && l !== 'Auto') setProp('Leading', 'unit', l); else setProp('Leading', 'enumeration', 'Auto');
+      }
     }
-    if (lastIndex < text.length) {
-      segments.push({ type: 'normal', text: text.slice(lastIndex) });
-    }
-    return segments.length > 0 ? segments : [{ type: 'normal', text }];
+  }
+
+  /** Un CharacterStyleRange por tramo (negrita o no): `makeBase` da un rango vacío con el formato local del cuerpo. */
+  private makeRunRanges(doc: Document, runs: Run[], makeBase: () => Element, pRange: Element | null): Element[] {
+    const list = runs.length ? runs : [{ text: '', bold: false }];
+    return list.map((r, i) => {
+      const range = makeBase();
+      const content = doc.createElement("Content");
+      content.textContent = r.text;
+      range.appendChild(content);
+      if (r.bold) this.applyBold(range, pRange);
+      if (i === list.length - 1) range.appendChild(doc.createElement("Br"));
+      return range;
+    });
   }
 
   private createParagraphRange(
     doc: Document,
-    text: string,
+    text: string | Run[],
     bulletTemplate: { ranges: IDMLCharacterRange[], paragraphStyle: string } | null,
     basePTemplate: Element | null,
     charTemplate?: Element | null,
     overrideStyle?: string
   ): Element {
+    const runs: Run[] = typeof text === 'string' ? [{ text: text || "", bold: false }] : text;
     const pRange = basePTemplate ? basePTemplate.cloneNode(false) as Element : doc.createElement("ParagraphStyleRange");
 
     if (overrideStyle) {
@@ -810,58 +923,57 @@ export class IDMLEngine {
         }
       }
 
-      let textRange: Element;
-      if (bulletTemplate.ranges.length >= 3 && bulletTemplate.ranges[2].originalNode) {
-        textRange = doc.importNode(bulletTemplate.ranges[2].originalNode, true) as Element;
-        const children = Array.from(textRange.childNodes);
-        for (const child of children) {
-          const name = this.getLocalName(child);
-          if (name === 'content' || name === 'br') {
-            textRange.removeChild(child);
+      const makeBase = (): Element => {
+        let textRange: Element;
+        if (bulletTemplate.ranges.length >= 3 && bulletTemplate.ranges[2].originalNode) {
+          textRange = doc.importNode(bulletTemplate.ranges[2].originalNode, true) as Element;
+          const children = Array.from(textRange.childNodes);
+          for (const child of children) {
+            const name = this.getLocalName(child);
+            if (name === 'content' || name === 'br') {
+              textRange.removeChild(child);
+            }
           }
+        } else {
+          textRange = doc.createElement("CharacterStyleRange");
+          textRange.setAttribute("AppliedCharacterStyle", "CharacterStyle/$ID/[No character style]");
         }
-      } else {
-        textRange = doc.createElement("CharacterStyleRange");
-        textRange.setAttribute("AppliedCharacterStyle", "CharacterStyle/$ID/[No character style]");
-      }
-
-      const content = doc.createElement("Content");
-      content.textContent = text || "";
-      textRange.appendChild(content);
-
-      const br = doc.createElement("Br");
-      textRange.appendChild(br);
-
-      pRange.appendChild(textRange);
+        return textRange;
+      };
+      for (const r of this.makeRunRanges(doc, runs, makeBase, pRange)) pRange.appendChild(r);
     } else {
-      let textRange: Element;
-      if (charTemplate) {
-        textRange = charTemplate.cloneNode(false) as Element;
-        const templateProps = charTemplate.getElementsByTagName('Properties')[0];
-        if (templateProps) {
-          textRange.appendChild(doc.importNode(templateProps, true));
+      const makeBase = (): Element => {
+        let textRange: Element;
+        if (charTemplate) {
+          textRange = charTemplate.cloneNode(false) as Element;
+          const templateProps = charTemplate.getElementsByTagName('Properties')[0];
+          if (templateProps) {
+            textRange.appendChild(doc.importNode(templateProps, true));
+          }
+        } else {
+          textRange = doc.createElement("CharacterStyleRange");
+          textRange.setAttribute("AppliedCharacterStyle", "CharacterStyle/$ID/[No character style]");
         }
-      } else {
-        textRange = doc.createElement("CharacterStyleRange");
-        textRange.setAttribute("AppliedCharacterStyle", "CharacterStyle/$ID/[No character style]");
-      }
-
-      const content = doc.createElement("Content");
-      content.textContent = text || "";
-      textRange.appendChild(content);
-
-      const br = doc.createElement("Br");
-      textRange.appendChild(br);
-
-      pRange.appendChild(textRange);
+        return textRange;
+      };
+      for (const r of this.makeRunRanges(doc, runs, makeBase, pRange)) pRange.appendChild(r);
     }
     return pRange;
   }
 
-  private createBlankParagraph(doc: Document, basePTemplate: Element | null): Element {
+  /** Párrafo vacío (solo Br) que conserva el estilo de párrafo y, si la plantilla los trae, los caracteres de viñeta (ZapfDingbats). */
+  private createBlankParagraph(doc: Document, basePTemplate: Element | null, bulletNodes: Element[] = [], charTemplate: Element | null = null): Element {
     const pRange = basePTemplate ? basePTemplate.cloneNode(false) as Element : doc.createElement("ParagraphStyleRange");
-    const cRange = doc.createElement("CharacterStyleRange");
-    cRange.setAttribute("AppliedCharacterStyle", "CharacterStyle/$ID/[No character style]");
+    for (const b of bulletNodes) pRange.appendChild(doc.importNode(b, true));
+    let cRange: Element;
+    if (charTemplate) {
+      cRange = charTemplate.cloneNode(false) as Element;
+      const templateProps = charTemplate.getElementsByTagName('Properties')[0];
+      if (templateProps) cRange.appendChild(doc.importNode(templateProps, true));
+    } else {
+      cRange = doc.createElement("CharacterStyleRange");
+      cRange.setAttribute("AppliedCharacterStyle", "CharacterStyle/$ID/[No character style]");
+    }
     const content = doc.createElement("Content");
     content.textContent = ""; // Párrafo vacío solo con Br
     cRange.appendChild(content);
@@ -871,6 +983,18 @@ export class IDMLEngine {
 
     pRange.appendChild(cRange);
     return pRange;
+  }
+
+  /** Estilo de párrafo de la plantilla con ese nombre (sin tildes ni mayúsculas) o null si no existe. */
+  private findParagraphStyle(styleName: string): string | null {
+    const normalize = (s: string) => s ? s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim().toUpperCase() : "";
+    const target = normalize(styleName);
+    if (!target) return null;
+    for (const style of Object.values(this.styles) as any[]) {
+      if (style?.type !== 'paragraph') continue;
+      if (normalize(style.name || '') === target || normalize(styleLastName(style.self || '')) === target) return style.self;
+    }
+    return null;
   }
 
   private resolveParagraphStyle(styleName: string): string {
@@ -891,7 +1015,19 @@ export class IDMLEngine {
     return `ParagraphStyle/${styleName}`;
   }
 
-  private getUpdatedStoryXml(story: IDMLStory, newText: string): string {
+  /** Ajustes de "Cuadrar" por etiqueta normalizada; valen solo mientras el texto de la historia sea aquel para el que se calcularon. */
+  private fits: Record<string, StoryFit> = {};
+  setCopyfits(fits: Record<string, StoryFit>): void { this.fits = { ...fits }; }
+  getCopyfits(): Record<string, StoryFit> { return { ...this.fits }; }
+
+  /** XML de la historia con el texto dado y, si hay un ajuste de tracking vigente para ese texto, con él aplicado. */
+  private getUpdatedStoryXml(story: IDMLStory, newText: string, withFit = true): string {
+    const xml = this.buildStoryXml(story, newText);
+    const fit = withFit ? this.fits[normalizeTag(story.scriptLabel)] : undefined;
+    return fitMatches(fit, newText) ? applyTrackingToXml(xml, fit.tracking) : xml;
+  }
+
+  private buildStoryXml(story: IDMLStory, newText: string): string {
     const doc = this.getParser().parseFromString(story.originalXml, "application/xml");
     const storyNode = (Array.from(doc.getElementsByTagName("*")) as Element[]).find(n => {
       const localName = this.getLocalName(n);
@@ -1033,6 +1169,8 @@ export class IDMLEngine {
         ranges: story.paragraphs[0].characterRanges,
         paragraphStyle: story.paragraphs[0].appliedStyle
       } : null;
+      // Formato local del cuerpo (p. ej. PointSize="25" de un titular): sin él el texto cae al tamaño del estilo de párrafo
+      if (!bulletTemplate && firstPRange) firstCharTemplate = cloneRangeWithProperties(this.pickBodyRange(firstPRange));
     }
 
     const children = Array.from(storyNode.childNodes);
@@ -1044,7 +1182,29 @@ export class IDMLEngine {
     }
 
     if (newText.trim().length === 0) {
-      storyNode.appendChild(this.createBlankParagraph(doc, basePTemplate));
+      // Marco en blanco: se conserva la estructura no textual (estilo de párrafo, viñetas de símbolos, objetos anclados)
+      // y el formato del cuerpo, para que el texto que se escriba después (y el sondeo de capacidad del backend, que
+      // hereda el estilo del último tramo) use el estilo real y no el de una viñeta o un tabulador.
+      const bulletNodes: Element[] = [];
+      let blankChar: Element | null = firstCharTemplate;
+      if (isLeyenda) {
+        if (leyendaBulletNode) bulletNodes.push(leyendaBulletNode);
+      } else if (bulletTemplate) {
+        const [symbol, spacing, body] = bulletTemplate.ranges;
+        if (symbol?.originalNode) bulletNodes.push(symbol.originalNode);
+        if (body?.originalNode) {
+          blankChar = cloneRangeWithProperties(body.originalNode);
+          // el espaciador (tabulador) toma el formato del cuerpo: el relleno se inserta tras él
+          if (spacing?.originalNode && blankChar) {
+            const sp = blankChar.cloneNode(true) as Element;
+            const c = doc.createElement("Content");
+            c.textContent = spacing.content.replace(/\r/g, '');
+            sp.appendChild(c);
+            bulletNodes.push(sp);
+          }
+        } else if (spacing?.originalNode) bulletNodes.push(spacing.originalNode);
+      }
+      storyNode.appendChild(this.createBlankParagraph(doc, basePTemplate, bulletNodes, blankChar));
       if (anchoredObjects.length > 0) {
         const firstP = storyNode.getElementsByTagName("ParagraphStyleRange")[0];
         if (firstP) {
@@ -1056,74 +1216,79 @@ export class IDMLEngine {
       return this.getSerializer().serializeToString(doc);
     }
 
-    const segments = this.parseTextWithIntertitles(newText);
-    for (let segIdx = 0; segIdx < segments.length; segIdx++) {
-      const segment = segments[segIdx];
-      if (segment.type === 'intertitle') {
-        const intertitleStyle = this.resolveParagraphStyle("INTERTITULO");
-        const pRange = this.createParagraphRange(doc, segment.text.trim(), null, basePTemplate, null, intertitleStyle);
+    // Sintaxis de marcado (negrita, intertítulos "=", "\\", automáticos): utils/textMarkup, la misma que usa el editor
+    const rule = isLeyenda ? null : (story.intertitleRule ?? null);
+    // Estilo de párrafo de los intertítulos: el que se llama igual que el estilo de carácter del GREP; si no existe,
+    // las líneas se quedan en el párrafo de cuerpo (el GREP las formatea solo).
+    const intertitleStyle = rule ? this.findParagraphStyle(rule.charStyle) : null;
+    const bodyStyle = this.dominantParagraphStyle(story.paragraphs) || (basePTemplate?.getAttribute('AppliedParagraphStyle') ?? '');
+    const paras = parseMarkup(newText, { leyenda: !!isLeyenda, rule });
+    const runtsOn = !isLeyenda && (this.avoidRuntsOverride ?? getAvoidRunts())
+      && isRuntBodyStory(story.scriptLabel, story.paragraphs?.[0]?.appliedStyle);
+    for (const para of paras) {
+      if (para.kind === 'intertitle' && intertitleStyle) {
+        const pRange = this.createParagraphRange(doc, para.text, null, basePTemplate, null, intertitleStyle);
+        storyNode.appendChild(pRange);
+      } else if (isLeyenda) {
+        let mRuns = para.runs;
+        let cText = '';
+        const full = runsText(para.runs);
+        const atIdx = full.indexOf('@@');
+        if (atIdx >= 0) {
+          const [before, after] = splitRuns(para.runs, atIdx, 2);
+          mRuns = trimRuns(before, 'end');
+          cText = runsText(after).trim();
+        }
+        const pRange = basePTemplate ? basePTemplate.cloneNode(false) as Element : doc.createElement("ParagraphStyleRange");
+        if (leyendaBulletNode) {
+          const bulletClone = doc.importNode(leyendaBulletNode, true) as Element;
+          pRange.appendChild(bulletClone);
+        }
+        if (runsText(mRuns).length > 0) {
+          const makeBase = (): Element => {
+            let textRange: Element;
+            if (firstCharTemplate) {
+              textRange = firstCharTemplate.cloneNode(false) as Element;
+              const templateProps = firstCharTemplate.getElementsByTagName('Properties')[0];
+              if (templateProps) textRange.appendChild(doc.importNode(templateProps, true));
+            } else {
+              textRange = doc.createElement("CharacterStyleRange");
+              textRange.setAttribute("AppliedCharacterStyle", "CharacterStyle/$ID/[No character style]");
+            }
+            return textRange;
+          };
+          // Con crédito, el Br de cada parte cierra su tramo (como antes): solo el último tramo de texto lo lleva
+          for (const r of this.makeRunRanges(doc, mRuns, makeBase, pRange)) pRange.appendChild(r);
+        }
+        if (cText.length > 0) {
+          let creditRange: Element;
+          if (creditoLeyendaTemplate) {
+            creditRange = creditoLeyendaTemplate.cloneNode(false) as Element;
+            const templateProps = creditoLeyendaTemplate.getElementsByTagName('Properties')[0];
+            if (templateProps) creditRange.appendChild(doc.importNode(templateProps, true));
+          } else {
+            creditRange = doc.createElement("CharacterStyleRange");
+            creditRange.setAttribute("AppliedCharacterStyle", "CharacterStyle/CREDITOLEYENDA");
+          }
+          const content = doc.createElement("Content");
+          content.textContent = cText;
+          const br = doc.createElement("Br");
+          creditRange.appendChild(content);
+          creditRange.appendChild(br);
+          pRange.appendChild(creditRange);
+        }
         storyNode.appendChild(pRange);
       } else {
-        const paragraphs = segment.text.split(/\r?\n/);
-        for (let i = 0; i < paragraphs.length; i++) {
-          const line = paragraphs[i].trim();
-          if (line.length === 0) continue;
-
-          if (isLeyenda) {
-            let mText = line;
-            let cText = '';
-            if (line.includes('@@')) {
-              const atIdx = line.indexOf('@@');
-              mText = line.substring(0, atIdx).trimEnd();
-              cText = line.substring(atIdx + 2).trim();
-            }
-            const pRange = basePTemplate ? basePTemplate.cloneNode(false) as Element : doc.createElement("ParagraphStyleRange");
-            if (leyendaBulletNode) {
-              const bulletClone = doc.importNode(leyendaBulletNode, true) as Element;
-              pRange.appendChild(bulletClone);
-            }
-            if (mText.length > 0) {
-              let textRange: Element;
-              if (firstCharTemplate) {
-                textRange = firstCharTemplate.cloneNode(false) as Element;
-                const templateProps = firstCharTemplate.getElementsByTagName('Properties')[0];
-                if (templateProps) textRange.appendChild(doc.importNode(templateProps, true));
-              } else {
-                textRange = doc.createElement("CharacterStyleRange");
-                textRange.setAttribute("AppliedCharacterStyle", "CharacterStyle/$ID/[No character style]");
-              }
-              const content = doc.createElement("Content");
-              content.textContent = mText;
-              textRange.appendChild(content);
-
-              const br = doc.createElement("Br");
-              textRange.appendChild(br);
-
-              pRange.appendChild(textRange);
-            }
-            if (cText.length > 0) {
-              let creditRange: Element;
-              if (creditoLeyendaTemplate) {
-                creditRange = creditoLeyendaTemplate.cloneNode(false) as Element;
-                const templateProps = creditoLeyendaTemplate.getElementsByTagName('Properties')[0];
-                if (templateProps) creditRange.appendChild(doc.importNode(templateProps, true));
-              } else {
-                creditRange = doc.createElement("CharacterStyleRange");
-                creditRange.setAttribute("AppliedCharacterStyle", "CharacterStyle/CREDITOLEYENDA");
-              }
-              const content = doc.createElement("Content");
-              content.textContent = cText;
-              const br = doc.createElement("Br");
-              creditRange.appendChild(content);
-              creditRange.appendChild(br);
-              pRange.appendChild(creditRange);
-            }
-            storyNode.appendChild(pRange);
-          } else {
-            const pRange = this.createParagraphRange(doc, line, bulletTemplate, basePTemplate, firstCharTemplate);
-            storyNode.appendChild(pRange);
+        const runs = runtsOn ? avoidRunt(para.runs) : para.runs;
+        const pRange = this.createParagraphRange(doc, runs, bulletTemplate, basePTemplate, firstCharTemplate);
+        // Línea que cumple el GREP pero NO es intertítulo (escapada con "\\"): se anula localmente el formato del GREP
+        if (rule && para.escaped && !bulletTemplate && basePTemplate) {
+          const pStyle = bodyStyle || basePTemplate.getAttribute('AppliedParagraphStyle') || '';
+          for (const csr of Array.from(pRange.getElementsByTagName('CharacterStyleRange')) as Element[]) {
+            this.neutralizeGrepStyles(doc, csr, pStyle, runsText(runs));
           }
         }
+        storyNode.appendChild(pRange);
       }
     }
 
@@ -1286,6 +1451,11 @@ export class IDMLEngine {
     for (const originalStory of Array.from(this.stories.values())) {
       if (!originalStory.scriptLabel) continue;
       const update = updatesMap.get(normalizeId(originalStory.id));
+      // FOLIO/FECHA los rellena la función Folio (applyFolio, más abajo): sin texto explícito se dejan como en la plantilla
+      if (!(update && update.isModified) && isFolioStoryXml(originalStory.originalXml)) {
+        this.zip.file(originalStory.name, originalStory.originalXml);
+        continue;
+      }
       const newContent = (update && update.isModified) ? (update.content || "") : "";
       const updatedXml = this.getUpdatedStoryXml(originalStory, newContent);
       this.zip.file(originalStory.name, updatedXml);
@@ -1320,6 +1490,26 @@ export class IDMLEngine {
     const copy = await new (window as any).JSZip().loadAsync(await blob.arrayBuffer());
     if (await applyFolio(copy, this.folio) === 0) return blob;
     return await copy.generateAsync({ type: "blob" });
+  }
+
+  /**
+   * XML de cada historia etiquetada con el texto recibido ({etiqueta: texto}), generado con la MISMA lógica
+   * de inyección que la exportación (intertítulos `=`/automáticos, negrita `**`, crédito `@@`, viñetas, objetos anclados).
+   * Devuelve {ruta dentro del IDML: xml}. No muta el estado del motor. El editor "Escribir en la página" lo
+   * envía al backend para que renderice exactamente lo que se exportará. Incluye el tracking de "Cuadrar" vigente
+   * (`withFit: false` da el XML base, el que se envía a /copyfit para calcularlo).
+   */
+  buildStoryXmls(texts: Record<string, string>, opts: { withFit?: boolean } = {}): Record<string, string> {
+    const byTag = new Map<string, string>();
+    for (const [label, text] of Object.entries(texts)) byTag.set(normalizeTag(label), text ?? "");
+    const out: Record<string, string> = {};
+    for (const story of this.stories.values()) {
+      if (!story.scriptLabel) continue;
+      const text = byTag.get(normalizeTag(story.scriptLabel));
+      if (text === undefined) continue;
+      out[story.name] = this.getUpdatedStoryXml(story, text, opts.withFit !== false);
+    }
+    return out;
   }
 
   /** IDML tal como se cargó (sin textos inyectados). */

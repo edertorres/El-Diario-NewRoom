@@ -12,7 +12,7 @@ import io
 import asyncio
 import threading
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from fastapi import FastAPI, File, UploadFile, HTTPException, Form
 from fastapi.middleware.cors import CORSMiddleware
@@ -21,6 +21,7 @@ from pydantic import BaseModel
 
 import httpx
 import designcraft_engine
+import copyfit
 
 # Configurar logging
 logging.basicConfig(
@@ -217,12 +218,13 @@ def _inherit_pages(base_dir: Path, tmp_dir: Path, pages: List[dict]) -> None:
 def _run_analyze(job_id: str, tmp_dir: Path, idml_path: Path, image_paths: List[Path],
                  mode: str, fill_threshold: float, texts: Optional[dict] = None,
                  opts: Optional[RenderOpts] = None, state: Optional[dict] = None,
-                 inherit_from: Optional[Path] = None) -> dict:
+                 inherit_from: Optional[Path] = None, styled_labels: Optional[set] = None,
+                 gaps: bool = False) -> dict:
     opts = opts or RenderOpts()
     result = designcraft_engine.analyze(
         idml_path, image_paths, mode, fill_threshold, out_dir=tmp_dir, texts=texts,
         pdf=opts.pdf, marks=opts.marks, pages=opts.pages, scale=opts.scale, fmt=opts.fmt,
-        state=state if state is not None else {},
+        state=state if state is not None else {}, styled_labels=styled_labels, gaps=gaps,
     )
     with _jobs_lock:
         if job_id in _jobs:
@@ -300,6 +302,7 @@ async def analyze_idml(
 @app.post("/preview-texts")
 async def preview_texts(
     texts: str = Form(...),
+    stories: Optional[str] = Form(None),
     job_id: Optional[str] = Form(None),
     file: Optional[UploadFile] = File(None),
     images: List[UploadFile] = File(default=[]),
@@ -310,10 +313,18 @@ async def preview_texts(
     pages: Optional[str] = Form(None),
     scale: Optional[float] = Form(None),
     format: str = Form("png"),
+    gaps: bool = Form(True),
 ):
     """Re-analiza un IDML aplicando los textos {etiqueta: texto} (JSON en `texts`).
 
-    Acepta las mismas opciones de render que /analyze (pdf, marks, pages, scale, format). Reutiliza el
+    `stories` (opcional, JSON {ruta: xml}, p. ej. "Stories/Story_u1db.xml") trae el XML de cada historia con el
+    texto ya inyectado con la lógica de la exportación (intertítulos, crédito, viñetas...): se sustituye tal cual
+    en la copia del IDML del job, de modo que el render coincide con lo que se exportará. Las etiquetas cubiertas
+    por `stories` no se reaplican como texto plano; `texts` sigue sirviendo para contar y para el resto.
+
+    Acepta las mismas opciones de render que /analyze (pdf, marks, pages, scale, format). `gaps` (por defecto sí) añade
+    a cada marco `gaps: [{column, lines, frameId}]` (huecos al pie de columna por reglas de separación, medidos con el
+    PDF del render de las páginas pedidas) y `gapPages` (páginas analizadas). Reutiliza el
     estado del análisis base (inspección, texto original y capacidades ya medidas): solo se vuelve a
     medir la capacidad de las historias cuyo texto cambió, y con `pdf=false&marks=false&pages=N` basta
     una invocación del CLI.
@@ -332,6 +343,14 @@ async def preview_texts(
         raise HTTPException(status_code=422, detail="texts debe ser un JSON {etiqueta: texto}")
     if not isinstance(parsed, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in parsed.items()):
         raise HTTPException(status_code=422, detail="texts debe ser un JSON {etiqueta: texto}")
+    story_xml: Dict[str, str] = {}
+    if stories is not None and stories.strip():
+        try:
+            story_xml = json.loads(stories)
+        except ValueError:
+            raise HTTPException(status_code=422, detail="stories debe ser un JSON {ruta: xml}")
+        if not isinstance(story_xml, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in story_xml.items()):
+            raise HTTPException(status_code=422, detail="stories debe ser un JSON {ruta: xml}")
     opts = _parse_render_opts(pdf, marks, pages, scale, format)
 
     base_dir: Optional[Path] = None
@@ -375,12 +394,23 @@ async def preview_texts(
         state["cap"] = dict(base_state.get("cap", {}))
         if links_dir.is_dir():
             image_paths = sorted(p for p in links_dir.iterdir() if p.is_file())
+        styled: Optional[set] = None
+        if story_xml:
+            try:
+                styled = designcraft_engine.patch_idml_stories(idml_path, idml_path, story_xml)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=f"stories no válido: {exc}")
+            designcraft_engine.refresh_state_for_patched(state, idml_path)
         with _jobs_lock:
             _jobs[new_id] = {"tmp_dir": str(tmp_dir), "created_at": time.time()}
         async with _analyze_sem:
             return await asyncio.to_thread(
-                _run_analyze, new_id, tmp_dir, idml_path, image_paths, mode, fill_threshold, parsed, opts, state, base_dir
+                _run_analyze, new_id, tmp_dir, idml_path, image_paths, mode, fill_threshold, parsed, opts, state, base_dir,
+                styled, gaps
             )
+    except HTTPException:
+        _drop_job(new_id, tmp_dir)
+        raise
     except designcraft_engine.DesignCraftError as exc:
         logger.error("DesignCraft falló en /preview-texts: %s", exc)
         _drop_job(new_id, tmp_dir)
@@ -389,6 +419,66 @@ async def preview_texts(
         logger.exception("Error en /preview-texts")
         _drop_job(new_id, tmp_dir)
         raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/copyfit")
+async def copyfit_stories(
+    job_id: str = Form(...),
+    stories: str = Form(...),
+    targets: Optional[str] = Form(None),
+    max_delta: Optional[int] = Form(None),
+):
+    """Cuadrar: microajuste de tracking por párrafo (sin IA) para quitar huecos al pie de columna y reducir sobrantes.
+
+    `job_id`: un análisis previo (/analyze o /preview-texts) del mismo documento. `stories` (JSON {ruta: xml}) como en
+    /preview-texts, SIN ajustes de tracking previos. `targets` (JSON, lista de rutas de `stories`; por defecto todas las
+    de varias columnas). `max_delta`: ± milésimas de em respecto al tracking efectivo (por defecto la etiqueta de documento
+    CUADRAR_TRACKING de la plantilla, o 10; tope 20). Devuelve por historia {tracking: {índice de ParagraphStyleRange:
+    valor absoluto}, before, after, applied, status, message}; si no mejora, `applied=false` y no hay que cambiar nada.
+    """
+    if not re.fullmatch(r"[0-9a-f]{32}", job_id):
+        raise HTTPException(status_code=422, detail="job_id no válido")
+    try:
+        story_xml = json.loads(stories)
+        tlist = json.loads(targets) if targets else None
+    except ValueError:
+        raise HTTPException(status_code=422, detail="stories/targets deben ser JSON")
+    if not isinstance(story_xml, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in story_xml.items()):
+        raise HTTPException(status_code=422, detail="stories debe ser un JSON {ruta: xml}")
+    if tlist is not None and (not isinstance(tlist, list) or not all(t in story_xml for t in tlist)):
+        raise HTTPException(status_code=422, detail="targets debe ser una lista de rutas presentes en stories")
+    if max_delta is not None and max_delta < 0:
+        raise HTTPException(status_code=422, detail="max_delta no válido")
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+        if job:
+            job["created_at"] = time.time()
+    if not job or not (Path(job["tmp_dir"]) / "input.idml").is_file() or not (job.get("state") or {}).get("mapping"):
+        raise HTTPException(status_code=410, detail="El análisis expiró: vuelve a generar la vista")
+    base_dir = Path(job["tmp_dir"])
+    state = job["state"]
+    work_root = Path(tempfile.mkdtemp(prefix="cf-", dir=TEMP_BASE))
+    try:
+        idml_path = work_root / "input.idml"
+        _link_or_copy(base_dir / "input.idml", idml_path)
+        if (base_dir / "Links").is_dir():
+            shutil.copytree(base_dir / "Links", work_root / "Links", copy_function=_link_or_copy)
+        try:
+            designcraft_engine.patch_idml_stories(idml_path, idml_path, story_xml)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=f"stories no válido: {exc}")
+        async with _analyze_sem:
+            return await asyncio.to_thread(copyfit.run, idml_path, state, story_xml, tlist, max_delta, 3, work_root)
+    except HTTPException:
+        raise
+    except designcraft_engine.DesignCraftError as exc:
+        logger.error("DesignCraft falló en /copyfit: %s", exc)
+        raise HTTPException(status_code=422, detail=f"No se pudo cuadrar: {exc}")
+    except Exception as exc:
+        logger.exception("Error en /copyfit")
+        raise HTTPException(status_code=500, detail=str(exc))
+    finally:
+        shutil.rmtree(work_root, ignore_errors=True)
 
 
 @app.post("/convert")

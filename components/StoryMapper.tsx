@@ -1,16 +1,17 @@
 
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
-import { IDMLStory, IDMLSpread, ImageFrame, UploadedImage, AnalysisResult } from '../types';
+import { IDMLStory, IDMLSpread, ImageFrame, UploadedImage, AnalysisResult, FrameAnalysis } from '../types';
 import { idmlEngine } from '../services/idmlEngine';
 import { rewriteContent, smartTrim, AiConfig } from '../services/gemini';
 import { uploadFile } from '../services/driveApi';
 import { getDriveConfig, getAppConfig } from '../services/driveService';
 import { googleAuth } from '../services/googleAuth';
 import { nextcloudAuth } from '../services/nextcloudAuth';
+import { getAvoidRunts, setAvoidRunts } from '../utils/typography';
 import { storageManager } from '../services/storage/StorageManager';
 import DestinationFolderSelector from './DestinationFolderSelector';
 import FolioFields from './FolioFields';
-import { FolioForm, emptyFolioForm, folioFormToValues, formatSpanishDate } from '../utils/folio';
+import { FolioForm, emptyFolioForm, folioFormToValues, formatSpanishDate, folioLabelSet } from '../utils/folio';
 import { MonacoEditor } from './MonacoEditor';
 import { WordCountIndicator } from './WordCountIndicator';
 import { PreviewModal } from './PreviewModal';
@@ -19,7 +20,10 @@ import { analyzeIdml } from '../services/previewApi';
 import LogViewer from './LogViewer';
 import { logService } from '../services/logService';
 import { normalizeTag, parseBatchText } from '../utils/tagUtils';
-import { applyStoryEdit, upsertBatchBlock, assignImage, unassignImage, countText } from '../utils/pageEditor';
+import { upsertBatchBlock, assignImage, unassignImage, countText, isEditableLabel, isLeyendaLabel, toDisplayText, fromDisplayText } from '../utils/pageEditor';
+import { oversetView } from '../utils/overset';
+import { handleLineBreakKey } from '../utils/domText';
+import { deriveStories, deriveStoriesDetailed, listEmptyFrames, emptyFramesMessage, templatePlaceholders, forcedBreakLabels } from '../utils/storyContent';
 import { getLimit } from '../utils/storyLimits';
 import {
   Sparkles,
@@ -65,6 +69,8 @@ interface Props {
   templateName?: string;
   templateCategory?: string;
   onResetTemplate?: () => void;
+  /** Abrir directamente "Escribir en la página" al montar (tras cargar una plantilla), si tiene marcos editables. */
+  autoOpenWrite?: boolean;
 }
 
 // Ordenamiento natural: FOTO1, FOTO2, FOTO10 en lugar de FOTO1, FOTO10, FOTO2
@@ -97,7 +103,7 @@ const naturalSort = (a: string, b: string): number => {
   return 0;
 };
 
-const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFolderId, batchText, setBatchText, templateName, templateCategory, onResetTemplate }) => {
+const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFolderId, batchText, setBatchText, templateName, templateCategory, onResetTemplate, autoOpenWrite }) => {
   const [selectedStoryId, setSelectedStoryId] = useState<string | null>(null);
   const [editedContent, setEditedContent] = useState<string>("");
   const [isProcessing, setIsProcessing] = useState(false);
@@ -138,25 +144,29 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
   const [currentImageTag, setCurrentImageTag] = useState<string | null>(null);
   const [isPreviewModalOpen, setIsPreviewModalOpen] = useState(false);
   const [previewMode, setPreviewMode] = useState<'view' | 'write'>('view');
-  // Texto escrito directamente en los marcos de la página (el editor lo entrega agrupado, con debounce y siempre antes de
-  // cerrar/exportar): va a las historias (isModified) y, si hay texto de inyección por lote, a su bloque ##ETIQUETA
-  // para que la inyección no lo pise. Usa refs: el editor puede llamar con un cierre (closure) ya viejo.
+  // Aviso previo a exportar con marcos vacíos (resuelve true = exportar igualmente) y petición de ir a un marco del editor
+  const [emptyPrompt, setEmptyPrompt] = useState<{ labels: string[]; resolve: (ok: boolean) => void } | null>(null);
+  const [focusRequest, setFocusRequest] = useState<{ label: string; nonce: number } | null>(null);
+  // Monaco (batchText) es la ÚNICA fuente de verdad del contenido: todo lo que se escribe fuera de Monaco (marcos de la
+  // página, panel lateral, editor individual, IA) crea o actualiza su bloque ##ETIQUETA en él, aunque esté vacío. Las
+  // historias crudas (`stories`) conservan el texto de la plantilla, que solo sirve de placeholder gris. Usa refs:
+  // los editores pueden llamar con un cierre (closure) ya viejo.
   const batchTextRef = useRef(batchText);
   batchTextRef.current = batchText;
   const storiesRef = useRef(stories);
   storiesRef.current = stories;
-  const handlePageTextsChange = useCallback((updates: Record<string, string>) => {
+  const writeBlocks = useCallback((updates: Record<string, string>) => {
     const entries = Object.entries(updates);
     if (entries.length === 0) return;
-    setStories(prev => entries.reduce((acc, [label, text]) => applyStoryEdit(acc, label, text), prev));
-    if (batchTextRef.current.trim()) {
-      const next = entries.reduce((acc, [label, text]) => upsertBatchBlock(acc, label, text), batchTextRef.current);
+    const next = entries.reduce((acc, [label, text]) => upsertBatchBlock(acc, label, text), batchTextRef.current);
+    if (next !== batchTextRef.current) {
       batchTextRef.current = next;
       setBatchText(next);
     }
     const ids = entries.flatMap(([label]) => storiesRef.current.filter(s => normalizeTag(s.scriptLabel) === normalizeTag(label)).map(s => s.id));
     if (ids.length) setModifiedStories(prev => (ids.every(id => prev.has(id)) ? prev : new Set([...prev, ...ids])));
-  }, [setStories, setBatchText]);
+  }, [setBatchText]);
+  const handlePageTextsChange = writeBlocks;
 
   // Estados para imágenes independientes
   const [uploadedImages, setUploadedImages] = useState<UploadedImage[]>([]);
@@ -191,6 +201,7 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
   const [showLogs, setShowLogs] = useState(false);
 
   const [showAiSettings, setShowAiSettings] = useState(false);
+  const [avoidRunts, setAvoidRuntsState] = useState<boolean>(() => getAvoidRunts());
   const [aiConfig, setAiConfig] = useState<AiConfig>({
     tone: "Profesional, conciso y directo",
     glossary: ""
@@ -206,6 +217,8 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
   const [templateError, setTemplateError] = useState<string | null>(null);
   const [verifiedAnalysis, setVerifiedAnalysis] = useState<{ result: AnalysisResult, text: string } | null>(null);
   const [verifyLoading, setVerifyLoading] = useState(false);
+  // Último render de la vista previa ("Escribir en la página"): sirve para resaltar el texto desbordado en el editor de texto
+  const [liveRender, setLiveRender] = useState<{ analysis: AnalysisResult; renderedTexts: Record<string, string> } | null>(null);
   const [templateMarks, setTemplateMarks] = useState(true);
   const templateRunId = useRef(0);
   // Plantilla cuyo análisis está en curso: evita lanzar el mismo /analyze dos veces (p. ej. StrictMode en dev)
@@ -221,6 +234,7 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
     setTemplateLoading(true);
     setTemplateError(null);
     setVerifiedAnalysis(null);
+    setLiveRender(null);
     try {
       const result = await analyzeIdml(original, [], 'template');
       if (myId !== templateRunId.current) return;
@@ -255,7 +269,7 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
     setVerifyLoading(true);
     setTemplateError(null);
     try {
-      const injected = injectBatchContentIntoStories(batchText, stories);
+      const injected = previewStories;
       const { blob } = await idmlEngine.generatePreviewBlob(injected, []);
       const result = await analyzeIdml(blob, [], 'page');
       setVerifiedAnalysis({ result, text: batchText });
@@ -308,6 +322,26 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
   };
 
   const batchCharCounts = getBatchCharCounts();
+  // Texto desbordado por etiqueta (del último render de la vista previa o de "Verificar con tu texto")
+  const batchOverset = useMemo(() => {
+    const parsed = parseBatchText(batchText);
+    let src: { frames: FrameAnalysis[]; rendered: (label: string) => string | undefined } | null = null;
+    if (verifiedAnalysis && verifiedAnalysis.text === batchText) {
+      const texts = parsed;
+      src = { frames: verifiedAnalysis.result.frames, rendered: l => texts[normalizeTag(l)] };
+    } else if (liveRender) {
+      const rt = liveRender.renderedTexts;
+      src = { frames: liveRender.analysis.frames, rendered: l => rt[l] ?? rt[normalizeTag(l)] };
+    }
+    if (!src) return undefined;
+    const out: Record<string, { from: number | null; approx: boolean; chars: number; words: number }> = {};
+    for (const f of src.frames) {
+      const key = normalizeTag(f.label);
+      const v = oversetView(f, parsed[key] ?? '', src.rendered(f.label), isLeyendaLabel(f.label));
+      if (v) out[key] = v;
+    }
+    return Object.keys(out).length ? out : undefined;
+  }, [batchText, verifiedAnalysis, liveRender]);
   const batchLimits = getBatchLimits();
 
   // Conteos actuales en vivo (mismas reglas que countChars/countWords) para la pestaña Plantilla
@@ -325,50 +359,34 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
   }, [batchText, templateAnalysis]);
 
 
-  // Función reutilizable para inyectar contenido del batchText en stories (sin modificar estado)
-  const injectBatchContentIntoStories = (batchTextInput: string, currentStories: IDMLStory[]): IDMLStory[] => {
-    if (!batchTextInput.trim()) return currentStories;
-
-    const parsedUpdates = parseBatchText(batchTextInput);
-    const availableLabels = new Set(currentStories.map(s => normalizeTag(s.scriptLabel)).filter(Boolean));
-    const detectedLabels = Object.keys(parsedUpdates);
-    const orphans = detectedLabels.filter(label => !availableLabels.has(label) && label !== "SOBRANTES");
-
-    // Reiniciar siempre SOBRANTES y reconstruir sólo con huérfanos + SOBRANTES explícito
-    let sobrantesAccumulated = "";
-    if (parsedUpdates["SOBRANTES"]) {
-      sobrantesAccumulated = `##SOBRANTES\n${parsedUpdates["SOBRANTES"]}`;
-    }
-    orphans.forEach(tag => {
-      const contentToAdd = parsedUpdates[tag];
-      sobrantesAccumulated += (sobrantesAccumulated ? "\n\n" : "") + `##${tag}\n${contentToAdd}`;
-    });
-
-    const updatedStories = currentStories.map((story) => {
-      const storyLabel = normalizeTag(story.scriptLabel);
-      if (storyLabel === "SOBRANTES") {
-        return { ...story, content: sobrantesAccumulated, isModified: true };
-      }
-      if (storyLabel) {
-        // Si tiene tag, usar el contenido del batch (o vacío si no está)
-        const newContent = parsedUpdates[storyLabel] || "";
-        return { ...story, content: newContent, isModified: true };
-      }
-      // Sin tag: preservar original
-      return story;
-    });
-
-    return updatedStories;
+  // Historias efectivas (lo que se previsualiza y se exporta): derivadas SIEMPRE de Monaco; un marco etiquetado sin
+  // bloque ##ETIQUETA (o con el bloque vacío) queda en blanco. Se recalculan solo si cambian Monaco o la plantilla.
+  const previewStories = useMemo(() => deriveStories(batchText, stories), [batchText, stories]);
+  const previewStoriesRef = useRef(previewStories);
+  previewStoriesRef.current = previewStories;
+  /** Antes de cualquier salida final (descarga IDML, subida a Drive/Nextcloud): si hay marcos editables vacíos pide confirmación. */
+  const confirmEmptyFrames = (): Promise<boolean> => {
+    const labels = listEmptyFrames(previewStoriesRef.current);
+    if (labels.length === 0) return Promise.resolve(true);
+    return new Promise<boolean>(resolve => setEmptyPrompt({ labels, resolve }));
   };
-
-  // Historias efectivas para la previsualización: se recalculan solo si cambian el texto por lote o las historias
-  // (no en cada render del mapeador)
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  const previewStories = useMemo(() => (batchText.trim() ? injectBatchContentIntoStories(batchText, stories) : stories), [batchText, stories]);
+  const answerEmptyPrompt = (ok: boolean, goTo?: string) => {
+    emptyPrompt?.resolve(ok);
+    setEmptyPrompt(null);
+    if (goTo) {
+      setFocusRequest({ label: goTo, nonce: Date.now() });
+      setPreviewMode('write');
+      setIsPreviewModalOpen(true);
+    }
+  };
+  // Texto de ejemplo de la plantilla por etiqueta (placeholder gris; nunca es contenido) y marcos con salto forzado
+  const placeholders = useMemo(() => templatePlaceholders(stories), [stories]);
+  const forcedBreaks = useMemo(() => forcedBreakLabels(stories), [stories]);
+  const folioLabels = useMemo(() => folioLabelSet(stories), [stories]);
 
   const storiesWithOverflow = useMemo(() =>
-    stories.filter(s => countChars(s.content) > getLimit(s)),
-    [stories]
+    previewStories.filter(s => s.scriptLabel && countChars(s.content) > getLimit(s)),
+    [previewStories]
   );
 
   const imageFramesByTag = useMemo(() => {
@@ -416,8 +434,8 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
   }, [stories, imageTags]);
 
   const selectedStory = useMemo(() =>
-    stories.find(s => s.id === selectedStoryId),
-    [stories, selectedStoryId]
+    previewStories.find(s => s.id === selectedStoryId),
+    [previewStories, selectedStoryId]
   );
 
   // CodeMirror eliminado - ahora usamos SimpleEditor que maneja todo internamente
@@ -425,7 +443,7 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
   useEffect(() => {
     if (stories.length > 0 && !selectedStoryId) {
       setSelectedStoryId(stories[0].id);
-      setEditedContent(stories[0].content);
+      setEditedContent(previewStoriesRef.current[0]?.content ?? "");
     }
   }, [stories]);
 
@@ -436,6 +454,16 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
       runTemplateAnalysis(false);
     }
   }, [stories.length]);
+
+  // Plantilla recién cargada: se abre directamente "Escribir en la página" (una sola vez, y solo si hay marcos editables)
+  const autoOpened = useRef(false);
+  useEffect(() => {
+    if (!autoOpenWrite || autoOpened.current || stories.length === 0) return;
+    autoOpened.current = true;
+    if (!stories.some(s => isEditableLabel(s.scriptLabel))) return;
+    setPreviewMode('write');
+    setIsPreviewModalOpen(true);
+  }, [autoOpenWrite, stories]);
 
   // Auto-aplicar batchText cuando cambian las stories (ej: al cargar nueva plantilla)
   useEffect(() => {
@@ -463,105 +491,70 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
   // Funciones de autocompletado manual eliminadas - ahora manejadas por SimpleEditor
   // Eliminadas: updateAutocompletePosition, insertAutocompleteTag, handleAutocompleteKeyDown, highlightedBatchText, handleBatchScroll
 
-  const handleEditorChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
-    const newVal = e.target.value;
-    setEditedContent(newVal);
-    if (selectedStoryId) {
-      setStories(prev => prev.map(s =>
-        s.id === selectedStoryId ? { ...s, content: newVal, isModified: true } : s
-      ));
-      setModifiedStories(prev => new Set(prev).add(selectedStoryId));
-    }
+  // Editor individual: escribe en el bloque ##ETIQUETA de Monaco (las historias sin etiqueta no tienen bloque: solo lectura)
+  const writeStoryText = (story: IDMLStory | undefined, text: string) => {
+    if (!story || !isEditableLabel(story.scriptLabel)) return;
+    writeBlocks({ [story.scriptLabel as string]: text });
   };
+
+  const handleEditorChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    const newVal = fromDisplayText(e.target.value);
+    setEditedContent(newVal);
+    writeStoryText(selectedStory, newVal);
+  };
+  // Mayús+Intro (o Intro en marcos de un solo párrafo con salto forzado, como CREDITO) inserta U+2028 en vez de un párrafo nuevo
+  const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    handleLineBreakKey(e, forcedBreaks.has(normalizeTag(selectedStory?.scriptLabel)));
+  };
+
+  // Si Monaco cambia el texto del marco seleccionado desde fuera, el editor individual lo refleja (sin pisar lo que se teclea:
+  // la comparación ignora espacios en los extremos, que el reparto por etiquetas recorta)
+  useEffect(() => {
+    if (selectedStory && selectedStory.content.trim() !== editedContent.trim()) setEditedContent(selectedStory.content);
+  }, [selectedStory?.content]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleAiRewrite = async () => {
     if (!selectedStoryId) return;
-    const story = stories.find(s => s.id === selectedStoryId);
+    const story = previewStories.find(s => s.id === selectedStoryId);
     setIsProcessing(true);
     const newText = await rewriteContent(editedContent, story?.scriptLabel || "", aiPrompt || "Mejora la redacción.", aiConfig, 'deepseek', getLimit(story) || undefined);
     setEditedContent(newText);
-    setStories(prev => prev.map(s =>
-      s.id === selectedStoryId ? { ...s, content: newText, isModified: true } : s
-    ));
-    setModifiedStories(prev => new Set(prev).add(selectedStoryId));
+    writeStoryText(story, newText);
     setIsProcessing(false);
   };
 
   const handleAutoTrimAll = async () => {
     if (storiesWithOverflow.length === 0) return;
     setIsProcessing(true);
-    const updatedStories = [...stories];
+    const updates: Record<string, string> = {};
     for (const story of storiesWithOverflow) {
       // Usar el límite de caracteres original para el recorte inteligente
-      const trimmedText = await smartTrim(story.content, getLimit(story) || 100, aiConfig);
-      const idx = updatedStories.findIndex(s => s.id === story.id);
-      if (idx !== -1) {
-        updatedStories[idx] = { ...updatedStories[idx], content: trimmedText, isModified: true };
-        setModifiedStories(prev => new Set(prev).add(story.id));
-      }
+      if (isEditableLabel(story.scriptLabel)) updates[story.scriptLabel as string] = await smartTrim(story.content, getLimit(story) || 100, aiConfig);
     }
-    setStories(updatedStories);
-    if (selectedStoryId) {
-      const current = updatedStories.find(s => s.id === selectedStoryId);
-      if (current) setEditedContent(current.content);
-    }
+    writeBlocks(updates);
+    const current = selectedStoryId ? storiesWithOverflow.find(s => s.id === selectedStoryId) : undefined;
+    if (current && updates[current.scriptLabel as string] != null) setEditedContent(updates[current.scriptLabel as string]);
     setIsProcessing(false);
   };
 
+  // "Validar Documento": no toca el contenido (siempre se deriva de Monaco); solo informa de etiquetas huérfanas y del
+  // resultado del reparto por etiquetas
   const handleBatchInject = async () => {
     if (!batchText.trim()) return;
-    setIsProcessing(true);
     setShowOrphanAlert(false);
-
-    // Usar parseBatchText de utils
-    const parsedUpdates = parseBatchText(batchText);
-
-    const availableLabels = new Set(stories.map(s => normalizeTag(s.scriptLabel)).filter(Boolean));
-    const detectedLabels = Object.keys(parsedUpdates);
-    const orphans = detectedLabels.filter(label => !availableLabels.has(label) && label !== "SOBRANTES");
-
+    const { stories: derived, orphans, detected } = deriveStoriesDetailed(batchText, stories);
+    const available = new Set(stories.map(s => normalizeTag(s.scriptLabel)).filter(Boolean));
     setInvalidTags(orphans);
-    setLastBatchLabels(new Set(detectedLabels));
-
+    setLastBatchLabels(new Set(detected));
     if (orphans.length > 0) setShowOrphanAlert(true);
-
-    let matchCount = 0;
-    const newModifiedIds = new Set(modifiedStories);
-    let sobrantesAccumulated = parsedUpdates["SOBRANTES"] ? `##SOBRANTES\n${parsedUpdates["SOBRANTES"]}` : "";
-
-    orphans.forEach(tag => {
-      const contentToAdd = parsedUpdates[tag];
-      sobrantesAccumulated += (sobrantesAccumulated ? "\n\n" : "") + `##${tag}\n${contentToAdd}`;
-    });
-
-    const updatedStories = stories.map((story) => {
-      const storyLabel = normalizeTag(story.scriptLabel);
-      if (storyLabel === "SOBRANTES") {
-        newModifiedIds.add(story.id);
-        return { ...story, content: sobrantesAccumulated, isModified: true };
-      }
-      if (storyLabel) {
-        newModifiedIds.add(story.id);
-        const newContent = parsedUpdates[storyLabel] || "";
-        if (parsedUpdates[storyLabel]) matchCount++;
-        return { ...story, content: newContent, isModified: true };
-      }
-      return story;
-    });
-
-    setStories(updatedStories);
-    setModifiedStories(newModifiedIds);
+    const matched = derived.filter(s => s.scriptLabel && normalizeTag(s.scriptLabel) !== 'SOBRANTES' && s.content.trim());
+    setModifiedStories(prev => new Set([...prev, ...derived.filter(s => s.scriptLabel && s.isModified).map(s => s.id)]));
     setBatchLog({
-      success: matchCount + (availableLabels.has("SOBRANTES") && sobrantesAccumulated ? 1 : 0),
-      total: detectedLabels.length,
+      success: matched.length + (available.has('SOBRANTES') && derived.some(s => normalizeTag(s.scriptLabel) === 'SOBRANTES' && s.content) ? 1 : 0),
+      total: detected.length,
       sobrantes: orphans.length
     });
-    setIsProcessing(false);
     setIsFullScreen(false); // Salir de full screen al actualizar para ver resultados
-    if (selectedStoryId) {
-      const updatedCurrent = updatedStories.find(s => s.id === selectedStoryId);
-      if (updatedCurrent) setEditedContent(updatedCurrent.content);
-    }
   };
 
   const handleImageClick = (tag: string) => {
@@ -848,7 +841,7 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
     }
   };
 
-  const filteredStories = stories.filter(s => {
+  const filteredStories = previewStories.filter(s => {
     const matchesSearch = (s.scriptLabel?.toLowerCase().includes(searchTerm.toLowerCase())) ||
       (s.content.toLowerCase().includes(searchTerm.toLowerCase()));
     const isTagged = !!s.scriptLabel;
@@ -905,6 +898,13 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
                 <label className="block text-[10px] font-black text-indigo-700 uppercase tracking-widest mb-2">Glosario y Reglas</label>
                 <textarea className="w-full px-4 py-3 bg-gray-50 border border-gray-200 rounded-xl focus:border-indigo-500 outline-none text-sm h-32 resize-none" value={aiConfig.glossary} onChange={(e) => setAiConfig(prev => ({ ...prev, glossary: e.target.value }))} />
               </div>
+              <label className="flex items-start gap-3 cursor-pointer select-none" data-testid="avoid-runts">
+                <input type="checkbox" className="mt-1 w-4 h-4 accent-indigo-600" checked={avoidRunts} onChange={(e) => { setAvoidRunts(e.target.checked); setAvoidRuntsState(e.target.checked); }} />
+                <span>
+                  <span className="block text-[10px] font-black text-indigo-700 uppercase tracking-widest">Evitar líneas cortas al final de párrafo</span>
+                  <span className="block text-xs text-gray-500 mt-0.5">Une las dos últimas palabras de los párrafos de cuerpo con un espacio de no separación para que la última línea no quede con una sola palabra corta. No cambia el conteo.</span>
+                </span>
+              </label>
               <button onClick={() => setShowAiSettings(false)} className="w-full py-4 bg-indigo-600 text-white rounded-2xl font-black text-xs uppercase tracking-widest shadow-xl hover:bg-indigo-700 transition-all">Guardar Configuración</button>
             </div>
           </div>
@@ -945,7 +945,7 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
                   const currentCharCount = countChars(story.content);
                   const originalCharCount = getLimit(story);
                   const normalizedStoryLabel = normalizeTag(story.scriptLabel);
-                  const isMissingFromBatch = batchLog && story.scriptLabel && !lastBatchLabels.has(normalizedStoryLabel) && normalizedStoryLabel !== "SOBRANTES";
+                  const isMissingFromBatch = batchLog && story.scriptLabel && !lastBatchLabels.has(normalizedStoryLabel) && normalizedStoryLabel !== "SOBRANTES" && !folioLabels.has(normalizedStoryLabel);
                   const statusColor = currentCharCount > originalCharCount ? 'text-red-600' : currentCharCount < originalCharCount ? 'text-amber-600' : 'text-green-600';
 
                   return (
@@ -1245,7 +1245,7 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
                   </button>
                   {storageManager.activeProvider.isAuthenticated() && (
                     <button
-                      onClick={() => setShowDestinationSelector(true)}
+                      onClick={async () => { if (await confirmEmptyFrames()) setShowDestinationSelector(true); }}
                       disabled={isUploading}
                       className="flex items-center gap-2 px-4 py-2 bg-purple-100 text-purple-700 rounded-lg font-medium text-xs hover:bg-purple-200 transition-colors disabled:opacity-50 disabled:cursor-not-allowed relative"
                     >
@@ -1275,12 +1275,11 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
                   <button
                     onClick={async () => {
                       try {
+                        if (!(await confirmEmptyFrames())) return;
                         setIsProcessing(true);
 
-                        // Inyectar contenido del batchText en stories si existe
-                        const storiesToUse = batchText.trim()
-                          ? injectBatchContentIntoStories(batchText, stories)
-                          : stories;
+                        // Contenido = solo lo que hay en Monaco (marcos sin bloque salen en blanco)
+                        const storiesToUse = previewStories;
 
                         // Sincronizar imágenes del sidebar al motor IDML
                         if (uploadedImages.length > 0) {
@@ -1367,11 +1366,14 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
                 value={batchText}
                 onChange={setBatchText}
                 stories={stories}
+                forcedBreakLabels={forcedBreaks}
+                folioLabels={folioLabels}
                 availableTags={availableTags}
                 imageTags={imageTags}
                 placeholder="Escribe aquí usando ##ETIQUETA para cada sección..."
                 isFullScreen={isFullScreen}
                 className="flex-1"
+                overset={batchOverset}
                 inlineCharCounts={{
                   counts: batchCharCounts,
                   limits: batchLimits,
@@ -1443,7 +1445,8 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
                   />
                 </div>
               </div>
-              <textarea className="flex-1 p-12 text-xl text-gray-800 leading-relaxed outline-none resize-none font-serif bg-white" value={editedContent} onChange={handleEditorChange} />
+              <textarea className="flex-1 p-12 text-xl text-gray-800 leading-relaxed outline-none resize-none font-serif bg-white placeholder:text-gray-300 placeholder:italic" value={toDisplayText(editedContent)} onChange={handleEditorChange} onKeyDown={handleEditorKeyDown}
+                placeholder={placeholders[normalizeTag(selectedStory.scriptLabel)] ? `${placeholders[normalizeTag(selectedStory.scriptLabel)]}` : undefined} disabled={!isEditableLabel(selectedStory.scriptLabel)} title="Mayús+Intro: salto de línea dentro del párrafo (↵)" />
               <div className="p-4 bg-indigo-50 border-t border-indigo-100 shrink-0"><div className="max-w-4xl mx-auto flex gap-3">
                 <input type="text" value={aiPrompt} onChange={(e) => setAiPrompt(e.target.value)} placeholder="Instrucciones IA..." className="flex-1 px-4 py-2.5 rounded-xl border-2 border-indigo-100 focus:border-indigo-500 outline-none text-xs bg-white shadow-inner font-medium" />
                 <button onClick={handleAiRewrite} disabled={isProcessing} className="bg-indigo-600 text-white px-6 py-2.5 rounded-xl font-black text-xs flex items-center gap-2 hover:bg-indigo-700 shadow-md">{isProcessing ? <Loader2 className="animate-spin" size={16} /> : <Sparkles size={16} />} Asistente IA</button>
@@ -1485,10 +1488,8 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
                 setUploadSuccess(null);
 
                 try {
-                  // Inyectar contenido del batchText en stories si existe
-                  const storiesToUse = batchText.trim()
-                    ? injectBatchContentIntoStories(batchText, stories)
-                    : stories;
+                  // Contenido = solo lo que hay en Monaco (marcos sin bloque salen en blanco)
+                  const storiesToUse = previewStories;
 
                   // Guardar carpeta destino para futuros nombres
                   setLastDestinationFolderPath(folderPath || null);
@@ -1780,6 +1781,32 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
         .scale-in { animation: scaleIn 0.2s ease-out; }
         @keyframes scaleIn { from { transform: scale(0.95); opacity: 0; } to { transform: scale(1); opacity: 1; } }
       `}</style>
+      {emptyPrompt && (
+        <div className="fixed inset-0 bg-black/40 backdrop-blur-sm z-[130] flex items-center justify-center p-6" role="alertdialog" aria-label="Marcos vacíos" data-testid="empty-frames-dialog">
+          <div className="w-full max-w-lg bg-white rounded-2xl shadow-2xl border border-gray-100 p-6">
+            <div className="flex items-start gap-3">
+              <div className="bg-amber-100 text-amber-700 p-2 rounded-xl"><AlertTriangle size={20} /></div>
+              <div className="flex-1">
+                <h3 className="text-sm font-black uppercase tracking-widest text-gray-900">Marcos vacíos</h3>
+                <p className="mt-2 text-sm font-medium text-gray-700">{emptyFramesMessage(emptyPrompt.labels)}</p>
+                <div className="mt-3 flex flex-wrap gap-1.5">
+                  {emptyPrompt.labels.map(l => (
+                    <button key={l} type="button" onClick={() => answerEmptyPrompt(false, l)}
+                      title="Cancelar y abrir este marco en 'Escribir en la página'"
+                      className="px-2 py-1 rounded-md text-[10px] font-black uppercase tracking-wider bg-gray-100 text-gray-700 border border-gray-300 hover:bg-indigo-50 hover:border-indigo-300 hover:text-indigo-700">
+                      {l} · ir al marco
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 mt-6">
+              <button type="button" onClick={() => answerEmptyPrompt(false)} className="px-4 py-2 text-xs font-bold border border-gray-300 rounded-lg hover:bg-gray-50">Cancelar</button>
+              <button type="button" onClick={() => answerEmptyPrompt(true)} className="px-4 py-2 text-xs font-bold bg-indigo-600 text-white rounded-lg hover:bg-indigo-700">Exportar igualmente</button>
+            </div>
+          </div>
+        </div>
+      )}
       <PreviewModal
         isOpen={isPreviewModalOpen}
         onClose={() => setIsPreviewModalOpen(false)}
@@ -1789,9 +1816,13 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
         uploadedImages={uploadedImages}
         initialMode={previewMode}
         onStoryTextsChange={handlePageTextsChange}
+        placeholders={placeholders}
+        forcedBreakLabels={forcedBreaks}
+        focusRequest={focusRequest}
         onAssignImage={assignPhotoToLabel}
         onRemoveImage={unassignPhotoFromLabel}
         aiConfig={aiConfig}
+        onRenderChange={r => { if (r) setLiveRender(r); }}
       />
       {showLogs && <LogViewer onClose={() => setShowLogs(false)} />}
     </div>

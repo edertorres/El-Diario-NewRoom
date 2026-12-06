@@ -1,5 +1,6 @@
 import { AnalysisResult } from '../types';
 import { storageManager } from './storage/StorageManager';
+import type { CopyfitResult } from '../utils/copyfit';
 
 /** Resuelve la URL base del servicio de preview. */
 export const getApiUrl = (): string => {
@@ -84,19 +85,22 @@ export const analyzeIdml = async (
 
 /**
  * Re-analiza con los textos actuales ({etiqueta: texto}) reutilizando en el backend el análisis previo
- * (`jobId`), sin volver a subir el IDML. Si el job expiró (410/404) o el backend no tiene el endpoint
+ * (`jobId`), sin volver a subir el IDML. `stories` ({ruta: xml}, de idmlEngine.buildStoryXmls) hace que el render use
+ * exactamente los estilos de la exportación; sin él, el backend solo sustituye el texto plano. Si el job expiró (410/404) o el backend no tiene el endpoint
  * (404/405), usa `fallback` para obtener el IDML actual (ya con los textos) y lo analiza completo.
  */
 export const previewTexts = async (
   jobId: string,
   texts: Record<string, string>,
   fallback: () => Promise<{ blob: Blob, images: Array<{ name: string, file: Blob }> }>,
-  opts: { mode?: 'page' | 'template', fillThreshold?: number, signal?: AbortSignal, render?: RenderOptions } = {}
+  opts: { mode?: 'page' | 'template', fillThreshold?: number, signal?: AbortSignal, render?: RenderOptions, stories?: Record<string, string> } = {}
 ): Promise<AnalysisResult> => {
-  const { mode = 'page', fillThreshold = 0.9, signal, render = {} } = opts;
+  const { mode = 'page', fillThreshold = 0.9, signal, render = {}, stories } = opts;
   const formData = new FormData();
   formData.append('job_id', jobId);
   formData.append('texts', JSON.stringify(texts));
+  // XML de cada historia con la lógica de inyección de la exportación ({ruta: xml}): el backend lo sustituye en el IDML
+  if (stories && Object.keys(stories).length > 0) formData.append('stories', JSON.stringify(stories));
   formData.append('mode', mode);
   formData.append('fill_threshold', String(fillThreshold));
   appendRenderOptions(formData, render);
@@ -115,6 +119,30 @@ export const previewTexts = async (
   }
   const err = await resp.json().catch(() => ({ detail: 'Error al actualizar la vista' }));
   throw new Error(err.detail || 'Error al actualizar la vista');
+};
+
+/**
+ * "Cuadrar": pide al backend el microajuste de tracking por párrafo (sin IA) de las historias `targets` (rutas de
+ * `stories`, que debe ser el XML BASE, sin ajustes previos). Devuelve {ruta: resultado}; si el análisis expiró lanza
+ * un error con `status` 410.
+ */
+export const copyfitStories = async (
+  jobId: string,
+  stories: Record<string, string>,
+  targets: string[],
+  opts: { maxDelta?: number, signal?: AbortSignal } = {}
+): Promise<Record<string, CopyfitResult>> => {
+  const formData = new FormData();
+  formData.append('job_id', jobId);
+  formData.append('stories', JSON.stringify(stories));
+  formData.append('targets', JSON.stringify(targets));
+  if (opts.maxDelta != null) formData.append('max_delta', String(opts.maxDelta));
+  const resp = await fetch(`${getApiUrl()}/copyfit`, { method: 'POST', headers: getAuthHeaders(), body: formData, signal: opts.signal });
+  if (!resp.ok) {
+    const err = await resp.json().catch(() => ({ detail: 'No se pudo cuadrar' }));
+    throw Object.assign(new Error(err.detail || 'No se pudo cuadrar'), { status: resp.status });
+  }
+  return (await resp.json()).results;
 };
 
 /**
