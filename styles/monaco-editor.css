@@ -212,3 +212,10 @@
 .monaco-overset-approx {
   opacity: 0.55;
 }
+
+/* Tablas [tabla]…[/tabla] */
+.monaco-table-line { background: rgba(14, 116, 144, 0.07); }
+.monaco-table-edge { background: rgba(14, 116, 144, 0.16); color: #0e7490 !important; font-weight: 700; }
+.monaco-table-sep { color: #0e7490 !important; font-weight: 700; }
+.monaco-table-merge { color: #7c3aed !important; font-weight: 700; background: rgba(124, 58, 237, 0.12); border-radius: 2px; }
+.monaco-table-bad { text-decoration: underline wavy #dc2626; text-underline-offset: 3px; }

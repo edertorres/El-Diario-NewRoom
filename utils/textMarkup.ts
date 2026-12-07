@@ -16,6 +16,8 @@
  * En LEYENDA no hay "=", "\" ni intertítulos: solo negrita y "@@".
  */
 
+import { findTableBlocks, tableVisibleLines, type TableBlock } from './tables';
+
 /** Salto de línea forzado (U+2028); ver pageEditor.LINE_SEP. */
 const LS = '\u2028';
 /** Espacio de no separación. */
@@ -169,7 +171,7 @@ export const matchesIntertitleRule = (visible: string, rule: IntertitleRule | nu
 // --------------------------------------------------------------------------- //
 // Análisis del texto
 // --------------------------------------------------------------------------- //
-export type LineKind = 'body' | 'intertitle';
+export type LineKind = 'body' | 'intertitle' | 'table';
 
 export interface MarkupLine {
     kind: LineKind;
@@ -182,6 +184,8 @@ export interface MarkupLine {
     /** `explicit` = "="; `auto` = cumple el GREP de la plantilla; `body` = cuerpo. */
     source: 'body' | 'explicit' | 'auto';
     escaped: boolean;
+    /** Solo `kind: 'table'`: el bloque `[tabla]…[/tabla]` (las líneas del bloque no generan más líneas). `text` es '' y `runs` vacío. */
+    table?: TableBlock;
 }
 
 export interface MarkupOptions {
@@ -195,7 +199,17 @@ export interface MarkupOptions {
 export const parseMarkup = (text: string, opts: MarkupOptions = {}): MarkupLine[] => {
     const lines = (text ?? '').split(/\r?\n/);
     const out: MarkupLine[] = [];
+    const blocks = new Map<number, TableBlock>();
+    if (!opts.leyenda) for (const b of findTableBlocks(text ?? '')) blocks.set(b.first, b);
+    let skipTo = -1;
     lines.forEach((raw, idx) => {
+        if (idx <= skipTo) return;
+        const block = blocks.get(idx);
+        if (block) {
+            skipTo = block.last;
+            out.push({ kind: 'table', lineIndex: idx, text: '', runs: [], source: 'body', escaped: false, table: block });
+            return;
+        }
         const line = raw.trim();
         if (!line) return;
         if (opts.leyenda) {
@@ -263,9 +277,25 @@ export const visibleTextMap = (text: string, leyenda = false): VisibleMap => {
     const lineSpans: Array<[number, number]> = []; // [inicio, fin] de cada línea (sin el salto)
     for (let m = re.exec(src); m; m = re.exec(src)) { lineSpans.push([from, m.index]); from = m.index + m[0].length; }
     lineSpans.push([from, src.length]);
-    for (const [a, b] of lineSpans) {
+    // bloques de tabla: en el texto compuesto son el marcador U+E009 (tabla real) o líneas con tabuladores, más título y notas
+    const blocks = new Map<number, TableBlock>();
+    if (!leyenda) for (const b of findTableBlocks(src)) blocks.set(b.first, b);
+    let skipTo = -1;
+    for (let k = 0; k < lineSpans.length; k++) {
+        if (k <= skipTo) continue;
+        const [a, b] = lineSpans[k];
         if (!first) { out.chars.push('\n'); out.map.push(Math.max(0, a - 1)); }
         first = false;
+        const block = blocks.get(k);
+        if (block) {
+            skipTo = block.last;
+            tableVisibleLines(block).forEach((vl, i) => {
+                if (i) { out.chars.push('\n'); out.map.push(lineSpans[vl.srcLine]?.[0] ?? a); }
+                const at = lineSpans[vl.srcLine]?.[0] ?? a;
+                for (const ch of vl.text) { out.chars.push(ch); out.map.push(at); }
+            });
+            continue;
+        }
         const raw = src.slice(a, b);
         const line = raw.trim();
         if (!line) { for (let i = 0; i < raw.length; i++) { out.chars.push(raw[i]); out.map.push(a + i); } continue; }

@@ -4,6 +4,7 @@
  */
 
 import { DriveConfig, NextcloudConfig, AppConfig } from '../types';
+import { parseExcludedList } from '../utils/editionFlow';
 
 export const getAppConfig = (): AppConfig => {
   const storageMode = (import.meta.env.VITE_STORAGE_MODE as any) || 'google';
@@ -12,6 +13,8 @@ export const getAppConfig = (): AppConfig => {
     ? {
       templatesFolderId: import.meta.env.VITE_DRIVE_TEMPLATES_FOLDER_ID,
       destinationRootFolderId: import.meta.env.VITE_DRIVE_DESTINATION_FOLDER_ID,
+      // la raíz de ediciones es la misma carpeta de destino (edición > página) salvo que se indique otra
+      editionsRootFolderId: import.meta.env.VITE_DRIVE_EDITIONS_FOLDER_ID || import.meta.env.VITE_DRIVE_DESTINATION_FOLDER_ID,
     }
     : undefined;
 
@@ -70,3 +73,16 @@ export const getActiveStorageConfig = () => {
 export const isDriveConfigured = (): boolean => {
   return getDriveConfig() !== null;
 };
+
+/** Carpeta raíz de las ediciones del proveedor activo (null si no está configurada). */
+export const getEditionsRoot = (): string | null => {
+  const config = getAppConfig();
+  const activeId = localStorage.getItem('storage_active_provider') || 'google-drive';
+  const root = activeId === 'nextcloud'
+    ? (config.nextcloud?.destinationRootPath || config.nextcloud?.destinationRootFolderId)
+    : config.google?.editionsRootFolderId;
+  return root || null;
+};
+
+/** Secciones que no se hacen con la app (VITE_EDITION_EXCLUDED_SECTIONS, separadas por comas; por defecto crucigrama, clasificados y por paga). */
+export const getExcludedSections = (): string[] => parseExcludedList(import.meta.env.VITE_EDITION_EXCLUDED_SECTIONS);

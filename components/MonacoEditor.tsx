@@ -6,6 +6,7 @@ import { getLimit } from '../utils/storyLimits';
 import { IDMLStory } from '../types';
 import { LINE_SEP } from '../utils/pageEditor';
 import { findUnpairedBold } from '../utils/textMarkup';
+import { blockFromClipboardData, blockInsertion, findTableBlocks, resolveMode, splitCells } from '../utils/tables';
 
 interface MonacoEditorProps {
   value: string;
@@ -294,6 +295,44 @@ export const MonacoEditor: React.FC<MonacoEditorProps> = ({
       }
     }
 
+    // Tablas `[tabla]…[/tabla]`: bloque con fondo, barras y celdas combinadas resaltadas, filas con otro número de celdas y aperturas sin cierre
+    const textLines = text.split(/\r?\n/);
+    const closed = new Set<number>();
+    for (const tb of findTableBlocks(text)) {
+      const nc = tb.model.rows[0].length;
+      const kind = resolveMode(tb.model) === 'real' ? 'tabla real' : 'texto con tabuladores';
+      for (let ln = tb.first; ln <= tb.last; ln++) {
+        closed.add(ln);
+        const lineText = textLines[ln] ?? '';
+        const isEdge = ln === tb.first || ln === tb.last;
+        decorations.push({
+          range: new monaco.Range(ln + 1, 1, ln + 1, Math.max(2, lineText.length + 1)),
+          options: {
+            isWholeLine: true,
+            className: isEdge ? 'monaco-table-edge' : 'monaco-table-line',
+            ...(ln === tb.first ? { hoverMessage: { value: `Tabla (${kind}, ${tb.model.rows.length} filas × ${nc} columnas${tb.model.header ? `, ${tb.model.header} de encabezado` : ''}). Se muestra como cuadrícula en la galera.` } } : {}),
+          }
+        });
+        if (isEdge) continue;
+        const re = /(?<!\\)\|/g;
+        for (let m = re.exec(lineText); m; m = re.exec(lineText)) {
+          decorations.push({ range: new monaco.Range(ln + 1, m.index + 1, ln + 1, m.index + 2), options: { inlineClassName: 'monaco-table-sep' } });
+        }
+        const mre = /(?<=^|\s|\|)(<<|\^\^)(?=\s|\||$)/g;
+        for (let m = mre.exec(lineText); m; m = mre.exec(lineText)) {
+          decorations.push({ range: new monaco.Range(ln + 1, m.index + 1, ln + 1, m.index + 3), options: { inlineClassName: 'monaco-table-merge', hoverMessage: { value: m[1] === '<<' ? 'Celda combinada con la de la izquierda.' : 'Celda combinada con la de arriba.' } } });
+        }
+        if (tb.model.srcRows.includes(ln) && splitCells(lineText).length !== nc) {
+          decorations.push({ range: new monaco.Range(ln + 1, 1, ln + 1, Math.max(2, lineText.length + 1)), options: { inlineClassName: 'monaco-table-bad', hoverMessage: { value: `Esta fila tiene ${splitCells(lineText).length} celdas y la tabla ${nc}: las que faltan se rellenan con celdas vacías.` } } });
+        }
+      }
+    }
+    for (let ln = 0; ln < textLines.length; ln++) {
+      if (/^\s*\[tabla(\s+[^\]\s]+)*\s*\]\s*$/i.test(textLines[ln]) && !closed.has(ln)) {
+        decorations.push({ range: new monaco.Range(ln + 1, 1, ln + 1, textLines[ln].length + 1), options: { inlineClassName: 'monaco-table-bad', hoverMessage: { value: 'Tabla sin cierre o con menos de dos columnas: añade `[/tabla]` o se imprimirá como texto.' } } });
+      }
+    }
+
     if (!decorationsRef.current) decorationsRef.current = editor.createDecorationsCollection();
     decorationsRef.current.set(decorations);
 
@@ -330,6 +369,25 @@ export const MonacoEditor: React.FC<MonacoEditorProps> = ({
     editorRef.current = editor;
 
     const disposables: monaco.IDisposable[] = [];
+
+    // Pegar una tabla (Excel, LibreOffice, Google Sheets, web: text/html con <table>; o TSV) la convierte en un bloque
+    // `[tabla]…[/tabla]` en líneas propias, con las cifras en formato colombiano. En captura, antes que el pegado de Monaco;
+    // cualquier otro pegado sigue igual.
+    const onPasteTable = (ev: ClipboardEvent) => {
+      const block = blockFromClipboardData(ev.clipboardData);
+      const model = editor.getModel();
+      const sel = editor.getSelection();
+      if (!block || !model || !sel) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const before = model.getValueInRange(new monaco.Range(1, 1, sel.startLineNumber, sel.startColumn));
+      const after = model.getValueInRange(new monaco.Range(sel.endLineNumber, sel.endColumn, model.getLineCount(), model.getLineMaxColumn(model.getLineCount())));
+      editor.executeEdits('paste-table', [{ range: sel, text: blockInsertion(before, after, block), forceMoveMarkers: true }]);
+      editor.focus();
+    };
+    const editorDom = editor.getDomNode();
+    editorDom?.addEventListener('paste', onPasteTable, true);
+    disposables.push({ dispose: () => editorDom?.removeEventListener('paste', onPasteTable, true) });
 
     // Placeholder emulation
     editor.onDidChangeModelContent(() => {

@@ -73,6 +73,10 @@ interface Props {
   onResetTemplate?: () => void;
   /** Abrir directamente "Escribir en la página" al montar (tras cargar una plantilla), si tiene marcos editables. */
   autoOpenWrite?: boolean;
+  /** Página abierta desde una carpeta de la edición: folio rellenado y exportación directa a esa carpeta con sufijo `_final`. */
+  pageContext?: { key: string; folderId: string; folderPath: string; folio: FolioForm; names: { idml: string; designcraft: string } } | null;
+  /** Etiquetas de las fotos asignadas (para informar de las que quedan sin marco al actualizar la maquetación). */
+  onPhotoLabels?: (labels: string[]) => void;
 }
 
 // Ordenamiento natural: FOTO1, FOTO2, FOTO10 en lugar de FOTO1, FOTO10, FOTO2
@@ -105,7 +109,7 @@ const naturalSort = (a: string, b: string): number => {
   return 0;
 };
 
-const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFolderId, batchText, setBatchText, templateName, templateCategory, onResetTemplate, autoOpenWrite }) => {
+const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFolderId, batchText, setBatchText, templateName, templateCategory, onResetTemplate, autoOpenWrite, pageContext, onPhotoLabels }) => {
   const [selectedStoryId, setSelectedStoryId] = useState<string | null>(null);
   const [editedContent, setEditedContent] = useState<string>("");
   const [isProcessing, setIsProcessing] = useState(false);
@@ -141,6 +145,8 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
     }).catch(() => { if (alive) setTemplateFolio(null); });
     return () => { alive = false; };
   }, [templateName, stories.length]);
+  // Página de una carpeta de edición: fecha, sección y nº de página salen de los nombres de carpeta
+  useEffect(() => { if (pageContext) setFolio(pageContext.folio); }, [pageContext?.key]); // eslint-disable-line react-hooks/exhaustive-deps
   // El motor aplica el folio en todos los blobs (preview, descarga y subida)
   useEffect(() => { idmlEngine.setFolio(folioFormToValues(folio)); }, [folio]);
 
@@ -174,6 +180,7 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
 
   // Estados para imágenes independientes
   const [uploadedImages, setUploadedImages] = useState<UploadedImage[]>([]);
+  useEffect(() => { onPhotoLabels?.(uploadedImages.map(i => i.customName)); }, [uploadedImages]); // eslint-disable-line react-hooks/exhaustive-deps
   const [isDragging, setIsDragging] = useState(false);
   const [uploadingImagesProgress, setUploadingImagesProgress] = useState<{ current: number, total: number } | null>(null);
   const [draggedImageId, setDraggedImageId] = useState<string | null>(null);
@@ -374,6 +381,197 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
   const previewStoriesRef = useRef(previewStories);
   previewStoriesRef.current = previewStories;
   /** Antes de cualquier salida final (descarga IDML, subida a Drive/Nextcloud): si hay marcos editables vacíos pide confirmación. */
+  // Exporta a una carpeta de Drive/Nextcloud (IDML, .designcraft y fotos). `names` fija los nombres (flujo por carpeta de página: `_final`).
+  const runDriveExport = async (folderId: string, folderPath: string, folioForm: FolioForm, names?: { idml: string; designcraft: string }) => {
+        setShowDestinationSelector(false);
+        setFolio(folioForm);
+        idmlEngine.setFolio(folioFormToValues(folioForm));
+
+        // Notas con "Ajustar" desactualizado (texto editado después): se avisa; el redactor decide
+        let doRefit = false;
+        const staleLabels = staleNoteLabels(idmlEngine.getCopyfits(), previewStories);
+        if (staleLabels.length > 0) {
+          const choice = await new Promise<'fit' | 'asis' | 'cancel'>(resolve => setStaleExport({ labels: staleLabels, resolve }));
+          setStaleExport(null);
+          if (choice === 'cancel') return;
+          doRefit = choice === 'fit';
+        }
+        setIsUploading(true);
+        setUploadSuccess(null);
+
+        try {
+          // Contenido = solo lo que hay en Monaco (marcos sin bloque salen en blanco)
+          const storiesToUse = previewStories;
+
+          // Guardar carpeta destino para futuros nombres
+          setLastDestinationFolderPath(folderPath || null);
+
+          // Preparar nombre del archivo IDML
+          const originalFileName = stories[0]?.name?.split('/').pop() || 'document.idml';
+          const baseFileName = originalFileName.replace(/\.xml$/i, '.idml');
+          const finalFileName = names?.idml ?? buildIdmlFileName({ folderPath, baseFileName });
+          const designcraftFileName = names?.designcraft ?? finalFileName.replace(/\.idml$/i, '') + '.designcraft';
+          const imageUpdates = uploadedImages.map(img => ({ tag: img.customName, file: img.file }));
+          const addNote = (n: string) => setUploadProgress(prev => ({ ...prev, notes: [...(prev.notes ?? []), n] }));
+
+          // Inicializar modal de progreso con el nombre del archivo
+          setUploadProgress({
+            isVisible: true,
+            status: 'uploading',
+            idmlFile: { name: finalFileName, status: 'uploading' },
+            designcraftFile: { name: designcraftFileName, status: 'uploading' },
+            images: [],
+            notes: [],
+            folderPath: folderPath || null
+          });
+
+          // "Ajustar ahora y exportar": escalón A (sin IA) para las notas con ajuste desactualizado.
+          // "Exportar así": se exporta con el ajuste anterior aproximado, igual que se ve en el editor.
+          if (doRefit) {
+            const refit = await refitStaleFits(idmlEngine, storiesToUse, imageUpdates,
+              msg => setUploadProgress(prev => ({ ...prev, phase: msg })));
+            setUploadProgress(prev => ({ ...prev, phase: undefined }));
+            const refitNote = describeRefit(refit);
+            if (refitNote) addNote(refitNote);
+          } else if (staleLabels.length > 0) {
+            addNote(`Exportadas con el ajuste anterior como aproximación: ${staleLabels.join(', ')}.`);
+          }
+
+          // Sincronizar imágenes del sidebar al motor IDML
+          if (uploadedImages.length > 0) {
+            await idmlEngine.bulkUpdateImages(imageUpdates);
+          }
+
+          // Configurar relinkeo automático relativo
+          // Usamos "." porque las imágenes se suben a la misma carpeta que el IDML
+          idmlEngine.setAutomaticRelink(useRelativeLinks, ".");
+
+          // Generar blob con stories que tienen el contenido inyectado
+          const blob = await idmlEngine.generateBlob(storiesToUse);
+
+          await uploadFile(blob, finalFileName, folderId);
+
+          // Actualizar estado de éxito del IDML
+          setUploadProgress(prev => ({
+            ...prev,
+            idmlFile: prev.idmlFile ? { ...prev.idmlFile, status: 'success' } : null
+          }));
+
+          // .designcraft con el mismo contenido y ajustes; si falla, el IDML ya está subido
+          try {
+            setUploadProgress(prev => ({ ...prev, phase: 'Generando .designcraft…' }));
+            // con vínculos relativos las fotos están junto al IDML y se incrustan en el .designcraft
+            const dcImages = useRelativeLinks ? uploadedImages.map(img => ({ name: imageLinkName(img.customName, img.file), file: img.file as Blob })) : [];
+            const { designcraft, warnings } = await convertIdmlToDesigncraft(new File([blob], finalFileName), dcImages);
+            await uploadFile(designcraft, designcraftFileName, folderId);
+            setUploadProgress(prev => ({ ...prev, designcraftFile: prev.designcraftFile ? { ...prev.designcraftFile, status: 'success' } : null }));
+            if (warnings.length) addNote(`.designcraft: ${warnings.join('; ')}`);
+          } catch (dcError: any) {
+            console.error('Error generando/subiendo .designcraft:', dcError);
+            const msg = `IDML subido; no se pudo generar el .designcraft: ${dcError.message}`;
+            setUploadProgress(prev => ({ ...prev, designcraftFile: prev.designcraftFile ? { ...prev.designcraftFile, status: 'error', error: msg } : null }));
+          }
+          setUploadProgress(prev => ({ ...prev, phase: undefined }));
+
+          // Subir imágenes si hay alguna
+          if (uploadedImages.length > 0) {
+            try {
+              await uploadImagesToStorage(folderId);
+            } catch (imageError: any) {
+              console.error('Error subiendo imágenes:', imageError);
+              // El estado de error ya se actualizó en uploadImagesToStorage
+            }
+          }
+
+          // Actualizar estado final del modal después de todo
+          setUploadProgress(prev => {
+            const hasErrors = prev.images.some(img => img.status === 'error') ||
+              (prev.idmlFile?.status === 'error') || (prev.designcraftFile?.status === 'error');
+            return {
+              ...prev,
+              status: hasErrors ? 'error' : 'success'
+            };
+          });
+
+          // Registrar log localmente (SQLite)
+          try {
+            let userEmail = 'Usuario desconocido';
+            const activeProviderId = storageManager.activeProvider.id;
+
+            if (activeProviderId === 'nextcloud') {
+              const ncState = nextcloudAuth.getState();
+              userEmail = ncState.user?.email || ncState.user?.displayName || ncState.user?.id || 'Usuario Nextcloud';
+            } else {
+              // Obtener usuario Google - intentar desde el estado primero
+              let user = googleAuth.getUser();
+
+              // Si no hay usuario, intentar obtenerlo directamente de la API si tenemos token
+              if (!user || !user.email) {
+                const accessToken = googleAuth.getAccessToken();
+                if (accessToken) {
+                  try {
+                    const userInfoResponse = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
+                      headers: { 'Authorization': `Bearer ${accessToken}` }
+                    });
+
+                    if (userInfoResponse.ok) {
+                      const userData = await userInfoResponse.json();
+                      user = {
+                        email: userData.email || '',
+                        name: userData.name || '',
+                        picture: userData.picture || ''
+                      };
+                    }
+                  } catch (error) {
+                    console.error('[Log] Error obteniendo usuario:', error);
+                  }
+                }
+              }
+              userEmail = user?.email || 'Usuario desconocido';
+            }
+            const nombrePlantilla = templateName || 'Carga manual';
+            const categoriaPlantilla = templateCategory || 'Sin categoría';
+            const carpetaDestino = folderPath || 'Carpeta no especificada';
+
+            console.log('[Log] Registrando operación local...', { userEmail, nombrePlantilla, carpetaDestino });
+
+            await logService.appendLog({
+              user_email: userEmail,
+              template: nombrePlantilla,
+              category: categoriaPlantilla,
+              destination: carpetaDestino
+            });
+
+            console.log('[Log] Log registrado con éxito en SQLite');
+          } catch (logError: any) {
+            // No interrumpir el flujo si falla el log
+            console.error('[Log] Error al registrar log en SQLite:', logError);
+          }
+
+          // Limpiar imágenes después de subir exitosamente
+          uploadedImages.forEach(img => {
+            if (img.preview) {
+              URL.revokeObjectURL(img.preview);
+            }
+          });
+          setUploadedImages([]);
+        } catch (error: any) {
+          console.error('Error al guardar en Drive:', error);
+
+          // Actualizar estado de error en el modal
+          setUploadProgress(prev => ({
+            ...prev,
+            status: 'error',
+            error: error.message,
+            idmlFile: prev.idmlFile ? { ...prev.idmlFile, status: 'error', error: error.message } : null,
+            designcraftFile: prev.designcraftFile ? { ...prev.designcraftFile, status: 'error', error: 'No se generó: falló la subida del IDML' } : null
+          }));
+        } finally {
+          setIsUploading(false);
+          setUploadingImagesProgress(null);
+        }
+  };
+
   const confirmEmptyFrames = (): Promise<boolean> => {
     const labels = listEmptyFrames(previewStoriesRef.current);
     if (labels.length === 0) return Promise.resolve(true);
@@ -1254,7 +1452,12 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
                   </button>
                   {storageManager.activeProvider.isAuthenticated() && (
                     <button
-                      onClick={async () => { if (await confirmEmptyFrames()) setShowDestinationSelector(true); }}
+                      onClick={async () => {
+                        if (!(await confirmEmptyFrames())) return;
+                        // con la página abierta desde una carpeta se sube directo a ella (sin pedir destino), con sufijo _final
+                        if (pageContext) await runDriveExport(pageContext.folderId, pageContext.folderPath, folio, pageContext.names);
+                        else setShowDestinationSelector(true);
+                      }}
                       disabled={isUploading}
                       className="flex items-center gap-2 px-4 py-2 bg-purple-100 text-purple-700 rounded-lg font-medium text-xs hover:bg-purple-200 transition-colors disabled:opacity-50 disabled:cursor-not-allowed relative"
                     >
@@ -1515,195 +1718,7 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
                 ? (getAppConfig().nextcloud?.destinationRootPath || getAppConfig().nextcloud?.destinationRootFolderId)
                 : getAppConfig().google?.destinationRootFolderId) || ''}
               templateFolio={templateFolio}
-              onSelect={async (folderId, folderPath, folioForm) => {
-                setShowDestinationSelector(false);
-                setFolio(folioForm);
-                idmlEngine.setFolio(folioFormToValues(folioForm));
-
-                // Notas con "Ajustar" desactualizado (texto editado después): se avisa; el redactor decide
-                let doRefit = false;
-                const staleLabels = staleNoteLabels(idmlEngine.getCopyfits(), previewStories);
-                if (staleLabels.length > 0) {
-                  const choice = await new Promise<'fit' | 'asis' | 'cancel'>(resolve => setStaleExport({ labels: staleLabels, resolve }));
-                  setStaleExport(null);
-                  if (choice === 'cancel') return;
-                  doRefit = choice === 'fit';
-                }
-                setIsUploading(true);
-                setUploadSuccess(null);
-
-                try {
-                  // Contenido = solo lo que hay en Monaco (marcos sin bloque salen en blanco)
-                  const storiesToUse = previewStories;
-
-                  // Guardar carpeta destino para futuros nombres
-                  setLastDestinationFolderPath(folderPath || null);
-
-                  // Preparar nombre del archivo IDML
-                  const originalFileName = stories[0]?.name?.split('/').pop() || 'document.idml';
-                  const baseFileName = originalFileName.replace(/\.xml$/i, '.idml');
-                  const finalFileName = buildIdmlFileName({ folderPath, baseFileName });
-                  const designcraftFileName = finalFileName.replace(/\.idml$/i, '') + '.designcraft';
-                  const imageUpdates = uploadedImages.map(img => ({ tag: img.customName, file: img.file }));
-                  const addNote = (n: string) => setUploadProgress(prev => ({ ...prev, notes: [...(prev.notes ?? []), n] }));
-
-                  // Inicializar modal de progreso con el nombre del archivo
-                  setUploadProgress({
-                    isVisible: true,
-                    status: 'uploading',
-                    idmlFile: { name: finalFileName, status: 'uploading' },
-                    designcraftFile: { name: designcraftFileName, status: 'uploading' },
-                    images: [],
-                    notes: [],
-                    folderPath: folderPath || null
-                  });
-
-                  // "Ajustar ahora y exportar": escalón A (sin IA) para las notas con ajuste desactualizado.
-                  // "Exportar así": se exporta con el ajuste anterior aproximado, igual que se ve en el editor.
-                  if (doRefit) {
-                    const refit = await refitStaleFits(idmlEngine, storiesToUse, imageUpdates,
-                      msg => setUploadProgress(prev => ({ ...prev, phase: msg })));
-                    setUploadProgress(prev => ({ ...prev, phase: undefined }));
-                    const refitNote = describeRefit(refit);
-                    if (refitNote) addNote(refitNote);
-                  } else if (staleLabels.length > 0) {
-                    addNote(`Exportadas con el ajuste anterior como aproximación: ${staleLabels.join(', ')}.`);
-                  }
-
-                  // Sincronizar imágenes del sidebar al motor IDML
-                  if (uploadedImages.length > 0) {
-                    await idmlEngine.bulkUpdateImages(imageUpdates);
-                  }
-
-                  // Configurar relinkeo automático relativo
-                  // Usamos "." porque las imágenes se suben a la misma carpeta que el IDML
-                  idmlEngine.setAutomaticRelink(useRelativeLinks, ".");
-
-                  // Generar blob con stories que tienen el contenido inyectado
-                  const blob = await idmlEngine.generateBlob(storiesToUse);
-
-                  await uploadFile(blob, finalFileName, folderId);
-
-                  // Actualizar estado de éxito del IDML
-                  setUploadProgress(prev => ({
-                    ...prev,
-                    idmlFile: prev.idmlFile ? { ...prev.idmlFile, status: 'success' } : null
-                  }));
-
-                  // .designcraft con el mismo contenido y ajustes; si falla, el IDML ya está subido
-                  try {
-                    setUploadProgress(prev => ({ ...prev, phase: 'Generando .designcraft…' }));
-                    // con vínculos relativos las fotos están junto al IDML y se incrustan en el .designcraft
-                    const dcImages = useRelativeLinks ? uploadedImages.map(img => ({ name: imageLinkName(img.customName, img.file), file: img.file as Blob })) : [];
-                    const { designcraft, warnings } = await convertIdmlToDesigncraft(new File([blob], finalFileName), dcImages);
-                    await uploadFile(designcraft, designcraftFileName, folderId);
-                    setUploadProgress(prev => ({ ...prev, designcraftFile: prev.designcraftFile ? { ...prev.designcraftFile, status: 'success' } : null }));
-                    if (warnings.length) addNote(`.designcraft: ${warnings.join('; ')}`);
-                  } catch (dcError: any) {
-                    console.error('Error generando/subiendo .designcraft:', dcError);
-                    const msg = `IDML subido; no se pudo generar el .designcraft: ${dcError.message}`;
-                    setUploadProgress(prev => ({ ...prev, designcraftFile: prev.designcraftFile ? { ...prev.designcraftFile, status: 'error', error: msg } : null }));
-                  }
-                  setUploadProgress(prev => ({ ...prev, phase: undefined }));
-
-                  // Subir imágenes si hay alguna
-                  if (uploadedImages.length > 0) {
-                    try {
-                      await uploadImagesToStorage(folderId);
-                    } catch (imageError: any) {
-                      console.error('Error subiendo imágenes:', imageError);
-                      // El estado de error ya se actualizó en uploadImagesToStorage
-                    }
-                  }
-
-                  // Actualizar estado final del modal después de todo
-                  setUploadProgress(prev => {
-                    const hasErrors = prev.images.some(img => img.status === 'error') ||
-                      (prev.idmlFile?.status === 'error') || (prev.designcraftFile?.status === 'error');
-                    return {
-                      ...prev,
-                      status: hasErrors ? 'error' : 'success'
-                    };
-                  });
-
-                  // Registrar log localmente (SQLite)
-                  try {
-                    let userEmail = 'Usuario desconocido';
-                    const activeProviderId = storageManager.activeProvider.id;
-
-                    if (activeProviderId === 'nextcloud') {
-                      const ncState = nextcloudAuth.getState();
-                      userEmail = ncState.user?.email || ncState.user?.displayName || ncState.user?.id || 'Usuario Nextcloud';
-                    } else {
-                      // Obtener usuario Google - intentar desde el estado primero
-                      let user = googleAuth.getUser();
-
-                      // Si no hay usuario, intentar obtenerlo directamente de la API si tenemos token
-                      if (!user || !user.email) {
-                        const accessToken = googleAuth.getAccessToken();
-                        if (accessToken) {
-                          try {
-                            const userInfoResponse = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
-                              headers: { 'Authorization': `Bearer ${accessToken}` }
-                            });
-
-                            if (userInfoResponse.ok) {
-                              const userData = await userInfoResponse.json();
-                              user = {
-                                email: userData.email || '',
-                                name: userData.name || '',
-                                picture: userData.picture || ''
-                              };
-                            }
-                          } catch (error) {
-                            console.error('[Log] Error obteniendo usuario:', error);
-                          }
-                        }
-                      }
-                      userEmail = user?.email || 'Usuario desconocido';
-                    }
-                    const nombrePlantilla = templateName || 'Carga manual';
-                    const categoriaPlantilla = templateCategory || 'Sin categoría';
-                    const carpetaDestino = folderPath || 'Carpeta no especificada';
-
-                    console.log('[Log] Registrando operación local...', { userEmail, nombrePlantilla, carpetaDestino });
-
-                    await logService.appendLog({
-                      user_email: userEmail,
-                      template: nombrePlantilla,
-                      category: categoriaPlantilla,
-                      destination: carpetaDestino
-                    });
-
-                    console.log('[Log] Log registrado con éxito en SQLite');
-                  } catch (logError: any) {
-                    // No interrumpir el flujo si falla el log
-                    console.error('[Log] Error al registrar log en SQLite:', logError);
-                  }
-
-                  // Limpiar imágenes después de subir exitosamente
-                  uploadedImages.forEach(img => {
-                    if (img.preview) {
-                      URL.revokeObjectURL(img.preview);
-                    }
-                  });
-                  setUploadedImages([]);
-                } catch (error: any) {
-                  console.error('Error al guardar en Drive:', error);
-
-                  // Actualizar estado de error en el modal
-                  setUploadProgress(prev => ({
-                    ...prev,
-                    status: 'error',
-                    error: error.message,
-                    idmlFile: prev.idmlFile ? { ...prev.idmlFile, status: 'error', error: error.message } : null,
-                    designcraftFile: prev.designcraftFile ? { ...prev.designcraftFile, status: 'error', error: 'No se generó: falló la subida del IDML' } : null
-                  }));
-                } finally {
-                  setIsUploading(false);
-                  setUploadingImagesProgress(null);
-                }
-              }}
+              onSelect={(folderId, folderPath, folioForm) => runDriveExport(folderId, folderPath, folioForm)}
               onCancel={() => setShowDestinationSelector(false)}
             />
           </div>

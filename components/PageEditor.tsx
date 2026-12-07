@@ -10,7 +10,7 @@ import { FitProposals } from './FitProposals';
 import { getImageInfo } from '../utils/imageFit';
 import { normalizeTag } from '../utils/tagUtils';
 import { folioLabelSet } from '../utils/folio';
-import { handleLineBreakKey, replaceTextUndoable } from '../utils/domText';
+import { handleLineBreakKey, handleTablePaste, replaceTextUndoable } from '../utils/domText';
 import type { AiConfig } from '../services/gemini';
 import { GalleyEditor, type GalleyOption } from './GalleyEditor';
 import { AnchoredBar, PhotoBar, TextBar } from './FloatingBars';
@@ -24,7 +24,7 @@ import {
     CountState, PpiLevel, effectivePpi, classifyPpi, withRenderOverset, imageForLabel, imagesSignature, isImageRendered, isEstimated, toDisplayText, fromDisplayText,
     PanelItemKind, buildReadingOrder, indexOfItem, stepItem, pairPhotoCaptions,
     PageBox, LastPick, boxKey, boxesAt, photoBoxAt, cycleSelect, describeItem, CYCLE_TOLERANCE_PX,
-    DraftStore, Debouncer, DebouncedSync, PageImgRec, mergePageImages, pickScale, pageNeedsRender, gapLabel, breakLabel, breakTitle, mergeGaps,
+    DraftStore, Debouncer, DebouncedSync, PageImgRec, mergePageImages, pickScale, pageNeedsRender, gapLabel, breakLabel, breakTitle, mergeGaps, tableOversetLabel,
 } from '../utils/pageEditor';
 
 /** Lo que el padre puede pedir al editor (p. ej. antes de cerrar, exportar o cambiar de modo). */
@@ -268,6 +268,7 @@ const TextBox = memo<{
                     data-edit-key={key}
                     onDoubleClick={() => h.openGalley('text', f.label)}
                     onMouseDown={e => { if (h.shouldCycleFromEditor(e)) { e.preventDefault(); h.skipNextClick(); h.pickAt(e); } }}
+                    onPaste={handleTablePaste}
                     onKeyDown={e => {
                         if (handleLineBreakKey(e, forcedBreak)) return;
                         if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); h.openGalley('text', f.label); }
@@ -313,6 +314,10 @@ const TextBox = memo<{
                     <span key={`${b.kind}:${b.column}:${b.text}`} data-testid="break-note" title={breakTitle(b)}
                         className="ml-1 px-1 py-0.5 rounded bg-amber-300 text-gray-900">{breakLabel(b, st.estimated)}</span>
                 ))}
+                {!!f.tableOverset && (
+                    <span data-testid="table-overset-note" title="La tabla del texto no cabe entera en el marco: acórtala, quita filas o amplía el espacio"
+                        className="ml-1 px-1 py-0.5 rounded bg-red-600 text-white">{tableOversetLabel(f.tableOverset)}</span>
+                )}
                 {f.gaps?.map(g => (
                     <span key={`${g.frameId}:${g.column}`} data-testid="gap-note" title="Hueco al pie de la columna: las reglas de separación (conservar con siguiente, líneas juntas...) dejaron espacio sin usar mientras la historia sigue en la columna siguiente"
                         className="ml-1 px-1 py-0.5 rounded bg-amber-300 text-gray-900">{gapLabel(g)}</span>
@@ -535,7 +540,7 @@ const GalleyHost: React.FC<FrameTextProps & {
     return <GalleyEditor label={frame.label} options={options} onSelectLabel={onSelectLabel} onClose={onClose}
         text={text} onTextChange={t => onChange(frame.label, t)} placeholder={placeholder} forcedBreak={forcedBreak}
         status={statusFor(text, frame, renderedTexts, fillThreshold)} overset={oversetView(frame, text, renderedTextOf(renderedTexts, frame.label), isLeyendaLabel(frame.label))}
-        fillThreshold={fillThreshold} aiConfig={aiConfig} intertitleRule={intertitleRule} gaps={frame.gaps} breaks={fitCtl?.bodyOk && !isLeyendaLabel(frame.label) ? frame.breaks ?? undefined : undefined} breaksApprox={isEstimated(text, renderedTextOf(renderedTexts, frame.label))} fit={fit} balanceHint={hint} style={style} className={className} />;
+        fillThreshold={fillThreshold} aiConfig={aiConfig} intertitleRule={intertitleRule} gaps={frame.gaps} tableOverset={frame.tableOverset} breaks={fitCtl?.bodyOk && !isLeyendaLabel(frame.label) ? frame.breaks ?? undefined : undefined} breaksApprox={isEstimated(text, renderedTextOf(renderedTexts, frame.label))} fit={fit} balanceHint={hint} style={style} className={className} />;
 };
 
 const TextBarHost: React.FC<FrameTextProps & { place: React.ComponentProps<typeof TextBar>['place'] }> = ({ frame, store, renderedTexts, fillThreshold, aiConfig, onChange, intertitleRule, place }) => {

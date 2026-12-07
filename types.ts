@@ -99,7 +99,10 @@ export interface Template {
   id: string;
   name: string;
   category: string;
+  /** Archivo IDML de la plantilla ('' si en Drive solo hay .designcraft). */
   idmlFileId: string;
+  /** Archivo .designcraft de la plantilla, si lo hay (se abre con /convert y se copia tal cual a la carpeta de la página). */
+  designcraftFileId?: string;
   previewFileId: string;
   previewUrl?: string;
   previewType?: 'image' | 'pdf';
@@ -115,6 +118,8 @@ export interface UploadedImage {
 export interface DriveConfig {
   templatesFolderId: string;
   destinationRootFolderId: string;
+  /** Raíz con las carpetas de edición (`JUEVES_2026_12_03/…`); por defecto la de destino. */
+  editionsRootFolderId: string;
 }
 
 export interface NextcloudConfig {
@@ -180,6 +185,9 @@ export interface FrameAnalysis {
   lastFill?: number | null;
   /** Viudas, huérfanas y sílabas sueltas del último render (solo notas de cuerpo); null/ausente si no se midió. */
   breaks?: FrameBreak[] | null;
+  /** Texto con tabla(s) real(es): filas totales y filas que no caben en el marco (rowBounds nulo en DesignCraft); ausente sin tablas. */
+  tableRows?: number;
+  tableOverset?: number;
 }
 
 /** Línea suelta de una nota de cuerpo, medida por el backend con el PDF del render. */

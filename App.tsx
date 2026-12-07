@@ -1,20 +1,29 @@
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { AppMode, IDMLStory, IDMLSpread, DriveConfig } from './types';
 import StoryMapper from './components/StoryMapper';
 import GoogleAuthButton from './components/GoogleAuthButton';
-import TemplateGallery from './components/TemplateGallery';
+import TemplateGallery, { TemplateOrigin } from './components/TemplateGallery';
+import EditionPicker from './components/EditionPicker';
+import PageFolderBar from './components/PageFolderBar';
 import { UserManual } from './components/UserManual';
 import { NextcloudAuthModal } from './components/NextcloudAuthModal';
 import { idmlEngine } from './services/idmlEngine';
 import { convertDesigncraft, convertIdmlToDesigncraft } from './services/previewApi';
-import { getAppConfig } from './services/driveService';
+import { getAppConfig, getEditionsRoot, getExcludedSections } from './services/driveService';
+import { parseBatchText } from './utils/tagUtils';
+import { listFilesInFolder, downloadFile, uploadFile } from './services/driveApi';
+import {
+  PageContext, PageFolder, EditionFolder, pageDraftKey, pageFitsKey, pickTemplateFile, detectNewerTemplate, pageTemplateFileName,
+  pageExportNames, folioFromPage, loadPageText, savePageText, diffLayouts, markFitsStale, type LayoutDiff,
+} from './utils/editionFlow';
 import { googleAuth } from './services/googleAuth';
 import { nextcloudAuth } from './services/nextcloudAuth';
 import { storageManager } from './services/storage/StorageManager';
 import NextcloudAuthButton from './components/NextcloudAuthButton';
 import { Layout, Upload, AlertTriangle, FileType, Cloud, BookOpen, Settings } from 'lucide-react';
 
+const PAGE_CHECK_MS = 3 * 60 * 1000;
 const App = () => {
   const [mode, setMode] = useState<AppMode>(AppMode.UPLOAD);
   const [stories, setStories] = useState<IDMLStory[]>([]);
@@ -42,10 +51,30 @@ const App = () => {
   // Tras cargar una plantilla (local, Drive, Nextcloud, .designcraft) el mapeador abre directo "Escribir en la página"
   const [autoOpenWrite, setAutoOpenWrite] = useState(false);
 
-  // Persistir batchText
+  // --- Flujo por carpeta de página de la edición ---
+  const [pageCtx, setPageCtx] = useState<PageContext | null>(null);
+  // Página elegida que aún no tiene plantilla en su carpeta: se muestra la galería para elegir una
+  const [pendingPage, setPendingPage] = useState<PageContext | null>(null);
+  const [pageOrigin, setPageOrigin] = useState<TemplateOrigin | null>(null);
+  const [updateCandidate, setUpdateCandidate] = useState<{ id: string; name: string; modifiedTime?: string } | null>(null);
+  const [pageChecking, setPageChecking] = useState(false);
+  const [pageUpdating, setPageUpdating] = useState(false);
+  const [pageSavingCopy, setPageSavingCopy] = useState(false);
+  const [pageMessage, setPageMessage] = useState<string | null>(null);
+  const [layoutReport, setLayoutReport] = useState<(LayoutDiff & { file: string }) | null>(null);
+  const photoLabelsRef = useRef<string[]>([]);
+  const spreadsRef = useRef<IDMLSpread[]>([]);
+  spreadsRef.current = spreads;
+  const pageCtxRef = useRef<PageContext | null>(null);
+  pageCtxRef.current = pageCtx;
+  const checkBusy = useRef(false);
+  const lastCheckAt = useRef(0);
+
+  // Persistir batchText: el borrador de la página abierta desde carpeta es propio (no se mezcla con el global ni con otras páginas)
   useEffect(() => {
-    localStorage.setItem('idml_batch_text', batchText);
-  }, [batchText]);
+    if (pageCtx) savePageText(pageCtx.key, batchText);
+    else localStorage.setItem('idml_batch_text', batchText);
+  }, [batchText, pageCtx?.key]);
 
   // Sincronizar storageManager con la selección del usuario
   useEffect(() => {
@@ -89,6 +118,7 @@ const App = () => {
     setIsConverting(isDesigncraft);
     setError(null);
     setConvertWarnings([]);
+    leavePageFlow();
 
     try {
       let source: File = file;
@@ -144,6 +174,7 @@ const App = () => {
   };
 
   const handleUseMock = () => {
+    leavePageFlow();
     const mock = idmlEngine.loadMock();
     setStories(mock.stories);
     setSpreads(mock.spreads);
@@ -152,6 +183,7 @@ const App = () => {
   };
 
   const handleLoadFromStorage = () => {
+    leavePageFlow();
     // Refrescar configuración para captar cambios de localStorage
     const freshConfig = getAppConfig();
     setAppConfig(freshConfig);
@@ -164,13 +196,194 @@ const App = () => {
     setShowTemplateGallery(true);
   };
 
-  const handleTemplateSelected = (selectedStories: IDMLStory[], selectedSpreads: IDMLSpread[], selectedTemplateName: string, selectedCategoryName: string, folderId?: string) => {
+  // Salir del flujo por carpeta (carga local, galería normal, demo): vuelve el borrador global y los ajustes por plantilla
+  const leavePageFlow = () => {
+    if (!pageCtxRef.current && !pendingPage) return;
+    setPageCtx(null);
+    setPendingPage(null);
+    setPageOrigin(null);
+    setUpdateCandidate(null);
+    setLayoutReport(null);
+    setPageMessage(null);
+    idmlEngine.setFitsScope(null);
+    setBatchText(localStorage.getItem('idml_batch_text') || '');
+  };
+
+  const sourceOf = (f: { id: string; name: string; modifiedTime?: string }) => ({ id: f.id, name: f.name, modifiedTime: f.modifiedTime });
+
+  /** Descarga el .designcraft de Drive y lo convierte a IDML por el camino de siempre (/convert). */
+  const loadDesigncraftFile = async (fileId: string, name: string) => {
+    const blob = await downloadFile(fileId);
+    const { idml, warnings } = await convertDesigncraft(new File([blob], name));
+    setConvertWarningsTitle('Avisos de la conversión DesignCraft → IDML:');
+    setConvertWarnings(warnings);
+    const file = new File([idml], name.replace(/\.designcraft$/i, '') + '.idml', { type: 'application/vnd.adobe.indesign-idml-package' });
+    return idmlEngine.loadFile(file);
+  };
+
+  const handleOpenPage = async (page: PageFolder, edition: EditionFolder) => {
+    setError(null);
+    setConvertWarnings([]);
+    setIsLoading(true);
+    setIsConverting(true);
+    try {
+      const key = pageDraftKey(edition.iso, page.number);
+      const base: PageContext = {
+        editionId: edition.id, editionName: edition.name, iso: edition.iso, pageFolderId: page.id, pageFolderName: page.name,
+        number: page.number, section: page.section, key, source: null,
+      };
+      idmlEngine.setFitsScope(pageFitsKey(key));
+      const files = await listFilesInFolder(page.id);
+      const pick = pickTemplateFile(files);
+      setUpdateCandidate(null);
+      setLayoutReport(null);
+      setPageOrigin(null);
+      if (!pick) {
+        // sin maquetación en la carpeta: se elige plantilla en la galería y se ofrece guardar la copia
+        setPendingPage(base);
+        setPageMessage(null);
+        setShowTemplateGallery(true);
+        return;
+      }
+      const result = await loadDesigncraftFile(pick.file.id, pick.file.name);
+      setStories(result.stories);
+      setSpreads(result.spreads);
+      setTemplateName(pick.file.name.replace(/\.designcraft$/i, ''));
+      setTemplateCategory(edition.name);
+      setImagesFolderId(page.id);
+      setBatchText(loadPageText(key));
+      setPageCtx({ ...base, source: sourceOf(pick.file) });
+      setPageMessage(pick.others.length
+        ? `Había ${pick.others.length + 1} maquetaciones en la carpeta; se abrió la más reciente (${pick.file.name}). Las otras: ${pick.others.map(f => f.name).join(', ')}.`
+        : null);
+      setAutoOpenWrite(true);
+      setMode(AppMode.MAPPING);
+    } catch (err) {
+      idmlEngine.setFitsScope(null);
+      setError(`No se pudo abrir la página: ${err instanceof Error ? err.message : 'error desconocido'}`);
+    } finally {
+      setIsLoading(false);
+      setIsConverting(false);
+    }
+  };
+
+  /** Busca en la carpeta una maquetación más nueva. `manual` = botón "Revisar maquetación" (informa también cuando no hay cambios o falla). */
+  const checkPageUpdate = useCallback(async (manual: boolean) => {
+    const ctx = pageCtxRef.current;
+    if (!ctx || checkBusy.current) return;
+    checkBusy.current = true;
+    lastCheckAt.current = Date.now();
+    if (manual) { setPageChecking(true); setPageMessage(null); }
+    try {
+      const files = await listFilesInFolder(ctx.pageFolderId);
+      const cand = ctx.source ? detectNewerTemplate(ctx.source, files) : pickTemplateFile(files)?.file ?? null;
+      if (pageCtxRef.current?.key !== ctx.key) return;
+      setUpdateCandidate(cand ? sourceOf(cand) : null);
+      if (manual && !cand) setPageMessage(`Sin cambios: la maquetación de la carpeta es la que tienes abierta (${new Date().toLocaleTimeString('es-CO', { hour: '2-digit', minute: '2-digit' })}).`);
+    } catch (err) {
+      if (manual) setPageMessage(`No se pudo revisar la carpeta: ${err instanceof Error ? err.message : 'error de red'}`);
+    } finally {
+      checkBusy.current = false;
+      if (manual) setPageChecking(false);
+    }
+  }, []);
+
+  // Revisión automática: al volver el foco a la pestaña y cada pocos minutos
+  useEffect(() => {
+    if (!pageCtx) return;
+    const onVisible = () => {
+      if (document.visibilityState === 'visible' && Date.now() - lastCheckAt.current > 15000) void checkPageUpdate(false);
+    };
+    const onFocus = () => { if (Date.now() - lastCheckAt.current > 15000) void checkPageUpdate(false); };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisible);
+    const timer = window.setInterval(() => void checkPageUpdate(false), PAGE_CHECK_MS);
+    return () => { window.removeEventListener('focus', onFocus); document.removeEventListener('visibilitychange', onVisible); window.clearInterval(timer); };
+  }, [pageCtx?.key, checkPageUpdate]);
+
+  const handleUpdateLayout = async () => {
+    const ctx = pageCtxRef.current;
+    const cand = updateCandidate;
+    if (!ctx || !cand) return;
+    setPageUpdating(true);
+    setError(null);
+    try {
+      // tamaños de los marcos de la maquetación actual, por etiqueta, para informar de lo que cambia
+      const sizes = (sp: IDMLSpread[]) => sp.flatMap(x => x.frames).filter(f => f.scriptLabel)
+        .map(f => ({ label: f.scriptLabel as string, width: f.width ?? 0, height: f.height ?? 0 }));
+      const oldSizes = sizes(spreadsRef.current);
+      const fitLabels = Object.keys(idmlEngine.getCopyfits());
+      idmlEngine.setFitsScope(pageFitsKey(ctx.key));
+      const result = await loadDesigncraftFile(cand.id, cand.name);
+      const diff = diffLayouts(oldSizes, sizes(result.spreads), Object.entries(parseBatchText(batchText)).filter(([, t]) => t.trim()).map(([k]) => k), photoLabelsRef.current, fitLabels);
+      // los ajustes de marcos cambiados quedan obsoletos (flujo actual: aproximados en pantalla y reajuste al exportar)
+      idmlEngine.setCopyfits(markFitsStale(idmlEngine.getCopyfits(), diff.staleFits));
+      setStories(result.stories);
+      setSpreads(result.spreads);
+      setPageCtx({ ...ctx, source: sourceOf(cand) });
+      setUpdateCandidate(null);
+      setLayoutReport({ ...diff, file: cand.name });
+      setPageMessage(null);
+    } catch (err) {
+      setError(`No se pudo actualizar la maquetación: ${err instanceof Error ? err.message : 'error desconocido'}`);
+    } finally {
+      setPageUpdating(false);
+    }
+  };
+
+  const handleSavePageCopy = async () => {
+    const ctx = pageCtxRef.current;
+    if (!ctx || !pageOrigin) return;
+    setPageSavingCopy(true);
+    setPageMessage(null);
+    try {
+      // si mientras tanto apareció una maquetación en la carpeta, no se pisa
+      const files = await listFilesInFolder(ctx.pageFolderId);
+      const existing = pickTemplateFile(files);
+      if (existing) {
+        setUpdateCandidate(sourceOf(existing.file));
+        setPageMessage('La carpeta ya tiene una maquetación (no se guardó tu copia para no pisarla). Pulsa "Actualizar maquetación" para usarla.');
+        return;
+      }
+      let dc: Blob;
+      if (pageOrigin.designcraftFileId) dc = await downloadFile(pageOrigin.designcraftFileId);
+      else {
+        const idml = await downloadFile(pageOrigin.idmlFileId);
+        dc = (await convertIdmlToDesigncraft(new File([idml], `${pageOrigin.name}.idml`))).designcraft;
+      }
+      const name = pageTemplateFileName(ctx.number, ctx.section);
+      const saved = await uploadFile(dc, name, ctx.pageFolderId);
+      setPageCtx({ ...ctx, source: { id: saved.id, name: saved.name || name, modifiedTime: saved.modifiedTime ?? new Date().toISOString() } });
+      setPageOrigin(null);
+      setPageMessage(`Copia guardada en la carpeta de la página: ${name}. El maquetador puede abrirla y ajustarla.`);
+    } catch (err) {
+      setPageMessage(`No se pudo guardar la copia: ${err instanceof Error ? err.message : 'error desconocido'}`);
+    } finally {
+      setPageSavingCopy(false);
+    }
+  };
+
+  const handleTemplateSelected = (selectedStories: IDMLStory[], selectedSpreads: IDMLSpread[], selectedTemplateName: string, selectedCategoryName: string, folderId?: string, origin?: TemplateOrigin) => {
     setStories(selectedStories);
     setSpreads(selectedSpreads);
+    setShowTemplateGallery(false);
+    if (pendingPage) {
+      // plantilla elegida para una página sin maquetación: borrador propio de la página y copia pendiente de guardar
+      setTemplateName(selectedTemplateName);
+      setTemplateCategory(pendingPage.editionName);
+      setImagesFolderId(pendingPage.pageFolderId);
+      setBatchText(loadPageText(pendingPage.key));
+      setPageCtx(pendingPage);
+      setPageOrigin(origin ?? null);
+      setPendingPage(null);
+      setPageMessage('Plantilla de la galería: guarda una copia en la carpeta de la página para que el maquetador la ajuste.');
+      setAutoOpenWrite(true);
+      setMode(AppMode.MAPPING);
+      return;
+    }
     setTemplateName(selectedTemplateName);
     setTemplateCategory(selectedCategoryName);
     setImagesFolderId(folderId);
-    setShowTemplateGallery(false);
     setAutoOpenWrite(true);
     setMode(AppMode.MAPPING);
   };
@@ -260,7 +473,11 @@ const App = () => {
                   ? appConfig.google!.templatesFolderId
                   : (appConfig.nextcloud?.templatesPath || appConfig.nextcloud?.templatesFolderId || '')}
                 onTemplateSelect={handleTemplateSelected}
-                onCancel={() => setShowTemplateGallery(false)}
+                context={pendingPage ? `Esta página (${pendingPage.pageFolderName}, ${pendingPage.editionName}) aún no tiene maquetación en su carpeta: elige una plantilla y luego guarda una copia en la carpeta.` : undefined}
+                onCancel={() => {
+                  setShowTemplateGallery(false);
+                  if (pendingPage) { setPendingPage(null); idmlEngine.setFitsScope(null); }
+                }}
               />
             ) : (
               <div className="max-w-2xl mx-auto">
@@ -288,6 +505,14 @@ const App = () => {
                       <AlertTriangle size={16} />
                       {error}
                     </div>
+                  )}
+                  {storageMode === 'google' && isAuthenticated && getEditionsRoot() && (
+                    <EditionPicker
+                      rootFolderId={getEditionsRoot()!}
+                      excluded={getExcludedSections()}
+                      onOpen={handleOpenPage}
+                      busy={isLoading}
+                    />
                   )}
                   <div className="space-y-4">
                     <button
@@ -367,9 +592,30 @@ const App = () => {
           </>
         )}
 
+        {mode === AppMode.MAPPING && pageCtx && (
+          <PageFolderBar
+            ctx={pageCtx}
+            candidate={updateCandidate}
+            checking={pageChecking}
+            updating={pageUpdating}
+            savingCopy={pageSavingCopy}
+            canSaveCopy={!pageCtx.source && !!pageOrigin}
+            message={pageMessage}
+            report={layoutReport}
+            onCheck={() => void checkPageUpdate(true)}
+            onUpdate={handleUpdateLayout}
+            onSaveCopy={handleSavePageCopy}
+            onDismissReport={() => setLayoutReport(null)}
+          />
+        )}
         {mode === AppMode.MAPPING && (
           <StoryMapper
-            key={templateName || 'local-upload'}
+            key={pageCtx ? `page:${pageCtx.key}` : (templateName || 'local-upload')}
+            pageContext={pageCtx ? {
+              key: pageCtx.key, folderId: pageCtx.pageFolderId, folderPath: `${pageCtx.editionName} > ${pageCtx.pageFolderName}`,
+              folio: folioFromPage(pageCtx.iso, pageCtx), names: pageExportNames(pageCtx.number, pageCtx.section),
+            } : null}
+            onPhotoLabels={labels => { photoLabelsRef.current = labels; }}
             stories={stories}
             setStories={setStories}
             spreads={spreads}

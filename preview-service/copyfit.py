@@ -137,7 +137,8 @@ def parse_paragraphs(xml: str) -> List[Para]:
 def _mk_para(idx: int, xml: str, start: int, end: int, attrs: str, nested: bool) -> Para:
     sm = re.search(r'AppliedParagraphStyle="([^"]*)"', attrs)
     body = xml[start:end]
-    text = html.unescape("".join(_CONTENT.findall(body)))
+    # el texto de las celdas de una tabla no es del párrafo (DesignCraft la ve como un solo carácter U+E009)
+    text = "" if "<Table " in body else html.unescape("".join(_CONTENT.findall(body)))
     trackings = []
     for c in _CSR_TAG.finditer(body):
         t = re.search(r'\sTracking="([^"]*)"', c.group(1))
@@ -334,13 +335,13 @@ def measure_columns(cols: List[dict], sid: int, overset: int, length: int, paras
     """Métricas de la historia a partir de sus columnas (con líneas del PDF, ver `column_gaps(cols_out=...)`).
     `paras` (objetos con `idx` y `text`): párrafos de la historia, para detectar viudas, huérfanas y sílabas sueltas."""
     scols = sorted((c for c in cols if c["story"] == sid), key=lambda c: c["n"])
-    lines_total = sum(len(c["lines"]) for c in scols)
+    lines_total = sum(len(text_lines(c)) for c in scols)
     # espacio medio entre palabras de las líneas justificadas (llegan hasta el borde derecho de su columna)
     gaps_by_line: List[Tuple[float, tuple, float]] = []
     runts = 0.0
     for c in scols:
         x0, _, x1, _ = c["rect"]
-        for ln in c["lines"]:
+        for ln in text_lines(c):
             words = ln[4] if len(ln) > 4 else []
             full = ln[2] >= x1 - 3.0
             if full and len(words) >= 4:
@@ -360,7 +361,7 @@ def measure_columns(cols: List[dict], sid: int, overset: int, length: int, paras
     used = [i for i, c in enumerate(scols) if c["lines"]]
     pitches = []
     for c in scols:
-        ys = sorted(l[1] for l in c["lines"])
+        ys = sorted(l[1] for l in text_lines(c))
         pitches += [b - a for a, b in zip(ys, ys[1:]) if 4 < b - a < 80]
     pitch = sorted(pitches)[len(pitches) // 2] if pitches else 12.0
     empty_last = 0
@@ -384,7 +385,7 @@ def measure_columns(cols: List[dict], sid: int, overset: int, length: int, paras
     if used:
         lc = scols[used[-1]]
         x0, _, x1, _ = lc["rect"]
-        last = max(lc["lines"], key=lambda l: (round(l[1]), l[0]))
+        last = max(text_lines(lc) or lc["lines"], key=lambda l: (round(l[1]), l[0]))
         last_fill = round(min(1.0, max(0.0, (last[2] - x0) / max(1.0, x1 - x0))), 2)
     breaks = story_breaks(cols, sid, paras) if paras else []
     widows = sum(1 for b in breaks if b["kind"] == "widow")
@@ -402,7 +403,7 @@ def last_line_fill(cols: List[dict], sid: int, paras: List[Para], cand: Dict[int
     seq = []  # (texto alfanumérico, relleno)
     for c in scols:
         x0, _, x1, _ = c["rect"]
-        for ln in sorted(c["lines"], key=lambda l: (round(l[1]), l[0])):
+        for ln in sorted(text_lines(c), key=lambda l: (round(l[1]), l[0])):
             txt = _alnum(" ".join(w[2] for w in ln[4])) if len(ln) > 4 else ""
             seq.append((txt, min(1.0, max(0.0, (ln[2] - x0) / max(1.0, x1 - x0)))))
     out: Dict[int, float] = {}
@@ -444,6 +445,17 @@ class _Ctx:
         self.cache: Dict[tuple, Tuple[Metrics, List[dict]]] = {}
         self.prep = list(state.get("prep_cmds") or [])
         self.paras = parse_paragraphs(xml)     # para detectar viudas/huérfanas en cada variante (el texto no cambia entre variantes)
+        # tablas reales de la historia: sus filas ocupan sitio pero no son líneas de texto (se miden en cada variante)
+        self.tables = [{"header": int(re.search(r'HeaderRowCount="(\d+)"', t).group(1) if 'HeaderRowCount="' in t else 0),
+                        "body": int(re.search(r'BodyRowCount="(\d+)"', t).group(1) if 'BodyRowCount="' in t else 0)}
+                       for t in re.findall(r"<Table\b[^>]*>", xml)]
+        self.tids: Dict[int, List[int]] = {}
+        if self.tables:
+            base_id = max((s["id"] for s in state.get("inspect", {}).get("stories", [])), default=0) + 1
+            try:
+                self.tids = eng.table_ids(base_idml, self.prep, {dc_id: self.tables}, base_id)
+            except Exception:  # noqa: BLE001  (accesorio: sin ello las filas se miden como texto)
+                self.tids = {}
 
     def variant_idml(self, xml: str, tag: str) -> Path:
         dst = self.work / f"{tag}.idml"
@@ -474,12 +486,21 @@ class _Ctx:
         if got is None:
             raise eng.DesignCraftError("story.get no devolvió la historia")
         lines = pdf_lines_words(pdf)
-        for f in (idml, pdf):
-            f.unlink(missing_ok=True)
+        pdf.unlink(missing_ok=True)
         if lines is None:
+            idml.unlink(missing_ok=True)
             raise eng.DesignCraftError("pdftotext no disponible: no se puede medir")
         cols: List[dict] = []
-        eng.column_gaps(lines, self.pages, {self.dc_id: self.frames}, self.frame_items, self.sp_pages, cols_out=cols)
+        trects: Dict[int, List[tuple]] = {}
+        if self.tids.get(self.dc_id):
+            try:
+                geo = eng.table_rows_geometry(idml, self.prep, {self.dc_id: self.tables}, self.tids, self.sp_pages)
+                for pg, rect in (geo.get(self.dc_id) or {}).get("rects", []):
+                    trects.setdefault(pg, []).append(rect)
+            except Exception:  # noqa: BLE001
+                trects = {}
+        idml.unlink(missing_ok=True)
+        eng.column_gaps(lines, self.pages, {self.dc_id: self.frames}, self.frame_items, self.sp_pages, cols_out=cols, table_rects=trects)
         length = len(got.get("text", ""))
         m = measure_columns(cols, self.dc_id, int(got.get("oversetChars") or 0), length, self.paras)
         m["sig"] = (*m["sig"], got.get("lines"))
@@ -517,14 +538,19 @@ def _score(m: Metrics, st: _St) -> float:
     return m.penalty() + st.cost()
 
 
-def line_paragraphs(cols: List[dict], sid: int, paras: List[Para]) -> Optional[List[List[int]]]:
-    """Índice de párrafo de cada línea del PDF de la historia, por columna (alineando por caracteres alfanuméricos
-    como `last_line_fill`). None si no cuadra."""
-    scols = sorted((c for c in cols if c["story"] == sid), key=lambda c: c["n"])
-    seq, owner = [], []   # (columna, texto)
-    for ci, c in enumerate(scols):
-        for ln in sorted(c["lines"], key=lambda l: (round(l[1]), l[0])):
-            seq.append((ci, _alnum(" ".join(w[2] for w in ln[4])) if len(ln) > 4 else ""))
+def text_lines(c: dict) -> List[tuple]:
+    """Líneas de texto de una columna (sin las cajas de filas de tabla)."""
+    return [l for l in c["lines"] if not is_table_line(l)]
+
+
+def is_table_line(ln: tuple) -> bool:
+    """La "línea" es la caja de una fila de tabla (`designcraft_engine.column_gaps` la sustituye por las líneas de sus celdas):
+    ocupa sitio en la columna, pero no es texto de ningún párrafo."""
+    return len(ln) > 5 and ln[5] == "T"
+
+
+def _align(seq: List[Tuple[int, str]], paras: List[Para]) -> Optional[List[int]]:
+    """Índice de párrafo de cada línea de `seq` ((columna, texto alfanumérico)), alineando por caracteres; None si no cuadra."""
     owner = [-1] * len(seq)
     i = 0
     for p in paras:
@@ -547,6 +573,27 @@ def line_paragraphs(cols: List[dict], sid: int, paras: List[Para]) -> Optional[L
         for k in range(i, j):
             owner[k] = p.idx
         i = j
+    return owner
+
+
+def line_paragraphs(cols: List[dict], sid: int, paras: List[Para]) -> Optional[List[List[int]]]:
+    """Índice de párrafo de cada línea del PDF de la historia, por columna (alineando por caracteres alfanuméricos
+    como `last_line_fill`). None si no cuadra. Las filas de tabla (ver `is_table_line`) no pertenecen a ningún párrafo (-1)
+    y no intervienen en el alineado."""
+    scols = sorted((c for c in cols if c["story"] == sid), key=lambda c: c["n"])
+    seq: List[Tuple[int, str]] = []   # (columna, texto)
+    tbl: List[bool] = []
+    for ci, c in enumerate(scols):
+        for ln in sorted(c["lines"], key=lambda l: (round(l[1]), l[0])):
+            seq.append((ci, _alnum(" ".join(w[2] for w in ln[4])) if len(ln) > 4 else ""))
+            tbl.append(is_table_line(ln))
+    keep = [k for k, t in enumerate(tbl) if not t]
+    sub = _align([seq[k] for k in keep], paras)
+    if sub is None:
+        return None
+    owner = [-1] * len(seq)
+    for k, o in zip(keep, sub):
+        owner[k] = o
     out: List[List[int]] = [[] for _ in scols]
     for (ci, _), o in zip(seq, owner):
         out[ci].append(o)
@@ -612,7 +659,7 @@ def hole_culprits(cols: List[dict], sid: int, paras: List[Para]) -> List[int]:
         return []
     pitches = []
     for c in scols:
-        ys = sorted(l[1] for l in c["lines"])
+        ys = sorted(l[1] for l in text_lines(c))
         pitches += [b - a for a, b in zip(ys, ys[1:]) if 4 < b - a < 80]
     pitch = sorted(pitches)[len(pitches) // 2] if pitches else 12.0
     out: List[int] = []
@@ -1057,7 +1104,7 @@ def run(base_idml: Path, state: dict, stories_xml: Dict[str, str], targets: Opti
     results: Dict[str, dict] = {}
     try:
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            for path in (targets if targets is not None else list(stories_xml)):
+            for path in (targets if targets is not None else [k for k in stories_xml if k.startswith("Stories/")]):
                 xml = stories_xml.get(path)
                 sid = path[len("Stories/Story_"):-len(".xml")]
                 d = state["mapping"].get(sid)

@@ -1,0 +1,8 @@
+Resultados 2023		
+Municipio	Votos	%
+Pereira	120,345	45.2%
+Dosquebradas	80,100	30.1%
+Santa Rosa de Cabal	25,002	9.4%
+Fuente: Registraduría		
+Dos líneas	"a
+b"	"con ""comillas"""

@@ -43,11 +43,23 @@ export class GoogleDriveProvider implements StorageProvider {
     return response.json();
   }
 
+  /** Todas las páginas de resultados de un listado (la raíz de ediciones supera fácilmente los 100 resultados por defecto). */
+  private async listAll(query: string, fields: string): Promise<any[]> {
+    const out: any[] = [];
+    let token = '';
+    do {
+      const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(query)}&fields=nextPageToken,files(${fields})&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true&corpora=allDrives${token ? `&pageToken=${encodeURIComponent(token)}` : ''}`;
+      const data = await this.request(url);
+      out.push(...(data.files ?? []));
+      token = data.nextPageToken ?? '';
+    } while (token);
+    return out;
+  }
+
   async listFolders(parentFolderId: string): Promise<StorageFolder[]> {
     const query = `'${parentFolderId}' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false`;
-    const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(query)}&fields=files(id,name)&supportsAllDrives=true&includeItemsFromAllDrives=true&corpora=allDrives`;
-    const data = await this.request(url);
-    return data.files.map((f: any) => ({
+    const files = await this.listAll(query, 'id,name');
+    return files.map((f: any) => ({
       id: f.id,
       name: f.name,
       parentId: parentFolderId
@@ -65,12 +77,12 @@ export class GoogleDriveProvider implements StorageProvider {
 
   async listFiles(folderId: string): Promise<StorageFile[]> {
     const query = `'${folderId}' in parents and trashed=false`;
-    const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(query)}&fields=files(id,name,mimeType,thumbnailLink,webContentLink)&supportsAllDrives=true&includeItemsFromAllDrives=true&corpora=allDrives`;
-    const data = await this.request(url);
-    return data.files.map((f: any) => ({
+    const files = await this.listAll(query, 'id,name,mimeType,modifiedTime,thumbnailLink,webContentLink');
+    return files.map((f: any) => ({
       id: f.id,
       name: f.name,
       mimeType: f.mimeType,
+      modifiedTime: f.modifiedTime,
       thumbnailUrl: f.thumbnailLink,
       downloadUrl: f.webContentLink
     }));
@@ -96,12 +108,12 @@ export class GoogleDriveProvider implements StorageProvider {
 
   async findFilesByName(folderId: string, fileName: string): Promise<StorageFile[]> {
     const query = `'${folderId}' in parents and name='${fileName.replace(/'/g, "\\'")}' and trashed=false`;
-    const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(query)}&fields=files(id,name,mimeType)&supportsAllDrives=true&includeItemsFromAllDrives=true&corpora=allDrives`;
-    const data = await this.request(url);
-    return data.files.map((f: any) => ({
+    const files = await this.listAll(query, 'id,name,mimeType,modifiedTime');
+    return files.map((f: any) => ({
       id: f.id,
       name: f.name,
-      mimeType: f.mimeType
+      mimeType: f.mimeType,
+      modifiedTime: f.modifiedTime
     }));
   }
 
@@ -139,7 +151,7 @@ export class GoogleDriveProvider implements StorageProvider {
     form.append('file', blob);
 
     const response = await fetch(
-      'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true',
+      'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id,name,mimeType,modifiedTime',
       {
         method: 'POST',
         headers: {
@@ -158,7 +170,8 @@ export class GoogleDriveProvider implements StorageProvider {
     return {
       id: data.id,
       name: data.name,
-      mimeType: data.mimeType
+      mimeType: data.mimeType,
+      modifiedTime: data.modifiedTime
     };
   }
 }

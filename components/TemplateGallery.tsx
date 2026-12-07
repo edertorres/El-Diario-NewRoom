@@ -2,16 +2,22 @@ import React, { useState, useEffect } from 'react';
 import { Template, DriveFolder, IDMLStory, IDMLSpread } from '../types';
 import { listFolders, listTemplatesInFolder, getTemplatePreview, downloadFile, validateFolderAccess } from '../services/driveApi';
 import { idmlEngine } from '../services/idmlEngine';
+import { convertDesigncraft } from '../services/previewApi';
 import { storageManager } from '../services/storage/StorageManager';
 import { Loader2, Search, Folder, Image, X, AlertCircle, ZoomIn } from 'lucide-react';
 
+/** De dónde salió la plantilla elegida (para copiarla a la carpeta de una página). */
+export interface TemplateOrigin { name: string; idmlFileId: string; designcraftFileId?: string }
+
 interface Props {
   templatesFolderId: string;
-  onTemplateSelect: (stories: IDMLStory[], spreads: IDMLSpread[], templateName: string, categoryName: string, folderId?: string) => void;
+  onTemplateSelect: (stories: IDMLStory[], spreads: IDMLSpread[], templateName: string, categoryName: string, folderId?: string, origin?: TemplateOrigin) => void;
   onCancel: () => void;
+  /** Texto de contexto bajo el título (p. ej. la página de la edición para la que se elige plantilla). */
+  context?: string;
 }
 
-const TemplateGallery: React.FC<Props> = ({ templatesFolderId, onTemplateSelect, onCancel }) => {
+const TemplateGallery: React.FC<Props> = ({ templatesFolderId, onTemplateSelect, onCancel, context }) => {
   const [categories, setCategories] = useState<DriveFolder[]>([]);
   const [selectedCategory, setSelectedCategory] = useState<string | null>(null);
   const [templates, setTemplates] = useState<Template[]>([]);
@@ -125,11 +131,20 @@ const TemplateGallery: React.FC<Props> = ({ templatesFolderId, onTemplateSelect,
     setLoadingTemplate(template.id);
     setError(null);
     try {
-      const blob = await downloadFile(template.idmlFileId);
-      const file = new File([blob], `${template.name}.idml`, { type: 'application/vnd.adobe.indesign-idml-package' });
+      let file: File;
+      if (template.idmlFileId) {
+        const blob = await downloadFile(template.idmlFileId);
+        file = new File([blob], `${template.name}.idml`, { type: 'application/vnd.adobe.indesign-idml-package' });
+      } else {
+        // solo hay .designcraft: se convierte a IDML con el mismo camino que la carga local
+        const dc = await downloadFile(template.designcraftFileId!);
+        const { idml } = await convertDesigncraft(new File([dc], `${template.name}.designcraft`));
+        file = new File([idml], `${template.name}.idml`, { type: 'application/vnd.adobe.indesign-idml-package' });
+      }
       const result = await idmlEngine.loadFile(file);
       const categoryName = categories.find(c => c.id === (selectedCategory || ''))?.name || 'Sin categoría';
-      onTemplateSelect(result.stories, result.spreads, template.name, categoryName, selectedCategory || undefined);
+      onTemplateSelect(result.stories, result.spreads, template.name, categoryName, selectedCategory || undefined,
+        { name: template.name, idmlFileId: template.idmlFileId, designcraftFileId: template.designcraftFileId });
     } catch (err: any) {
       console.error('Error cargando plantilla:', err);
       setError(`Error al cargar plantilla: ${err.message}`);
@@ -185,7 +200,10 @@ const TemplateGallery: React.FC<Props> = ({ templatesFolderId, onTemplateSelect,
     <div className="max-w-6xl mx-auto">
       <div className="bg-white rounded-xl shadow-lg border border-gray-200 p-6">
         <div className="flex items-center justify-between mb-6">
-          <h2 className="text-2xl font-bold text-gray-900">Plantillas de {storageManager.activeProvider.name}</h2>
+          <div>
+            <h2 className="text-2xl font-bold text-gray-900">Plantillas de {storageManager.activeProvider.name}</h2>
+            {context && <p className="text-sm text-indigo-700 mt-1" data-testid="gallery-context">{context}</p>}
+          </div>
           <button
             onClick={onCancel}
             className="p-2 hover:bg-gray-100 rounded-lg transition-colors"

@@ -37,7 +37,7 @@ export const paragraphFacts = (xml: string): ParaFact[] => {
         }
         const withOwn = [...tr].filter(x => x !== '');
         const mixed = tr.size > 1;
-        const candidate = style === dominant && text.trim().length >= FIT_MIN_CHARS && !text.includes('￼') && !text.includes('\x08') && !mixed;
+        const candidate = style === dominant && !body.includes('<Table ') && text.trim().length >= FIT_MIN_CHARS && !text.includes('￼') && !text.includes('\x08') && !mixed;
         const own = withOwn.length === 1 && !mixed ? Number(withOwn[0]) : null;
         return { index, hash: textHash(text), style, candidate, own: Number.isFinite(own as number) ? own : null };
     });

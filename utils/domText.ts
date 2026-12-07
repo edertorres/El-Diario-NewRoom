@@ -1,4 +1,6 @@
+import type React from 'react';
 import { BREAK_MARK } from './pageEditor';
+import { blockFromClipboardData, blockInsertion } from './tables';
 
 /**
  * Inserta texto en el cursor de un `<textarea>` como si lo tecleara el usuario (conserva el historial de deshacer y
@@ -45,5 +47,20 @@ export const handleLineBreakKey = (e: { key: string; shiftKey: boolean; ctrlKey:
     if (!e.shiftKey && !forcedByDefault) return false;
     e.preventDefault();
     insertTextAtCursor(e.currentTarget, BREAK_MARK + '\n');
+    return true;
+};
+
+/**
+ * `onPaste` de los textarea de texto de marco: si el portapapeles trae una tabla (Excel, LibreOffice, Google Sheets, web: text/html con
+ * `<table>`; o varias líneas con tabuladores), la inserta como bloque `[tabla]…[/tabla]` en líneas propias, con las cifras en formato
+ * colombiano (ver utils/tables.ts). Cualquier otro pegado sigue igual. Devuelve true si convirtió una tabla.
+ */
+export const handleTablePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>): boolean => {
+    const block = blockFromClipboardData(e.clipboardData);
+    if (!block) return false;
+    e.preventDefault();
+    const ta = e.currentTarget;
+    const a = ta.selectionStart ?? ta.value.length, b = ta.selectionEnd ?? a;
+    insertTextAtCursor(ta, blockInsertion(ta.value.slice(0, a), ta.value.slice(b), block));
     return true;
 };

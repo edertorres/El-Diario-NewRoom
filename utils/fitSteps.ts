@@ -93,7 +93,7 @@ export interface IntertitleSpot {
     column: number;
 }
 
-interface Para { kind: 'body' | 'intertitle'; lineIndex: number; text: string; start: number; end: number }
+interface Para { kind: 'body' | 'intertitle' | 'table'; lineIndex: number; text: string; start: number; end: number }
 
 /** Párrafos del texto con su posición acumulada (en caracteres visibles), para estimar la columna a la que caen. */
 const paragraphsOf = (text: string, rule?: IntertitleRule | null): { paras: Para[]; total: number } => {

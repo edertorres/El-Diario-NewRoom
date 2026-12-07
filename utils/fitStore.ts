@@ -2,13 +2,13 @@ import type { StoryFit } from './copyfit';
 
 /**
  * Persistencia de los ajustes de "Ajustar" por plantilla (localStorage), para que sobrevivan a recargar la página:
- * `idml_fits:<id de plantilla>` = {etiqueta: ajuste con hash}. Se guardan las últimas MAX_TEMPLATES plantillas.
+ * `idml_fits:<id de plantilla>` = {etiqueta: ajuste con hash}. Se guardan las últimas MAX_TEMPLATES plantillas o páginas (con carpeta, la clave es `page:<fecha>|<nº>`).
  * El id de plantilla es nombre + tamaño del IDML (`templateId`). Un ajuste restaurado cuyo texto ya no coincide queda
  * obsoleto (no se aplica) y se reajusta al exportar.
  */
 const PREFIX = 'idml_fits:';
 const INDEX = 'idml_fits_index';
-export const MAX_TEMPLATES = 8;
+export const MAX_TEMPLATES = 40;
 
 type Store = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 const defaultStore = (): Store | undefined => { try { return globalThis.localStorage; } catch { return undefined; } };

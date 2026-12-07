@@ -1,13 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ChevronDown, Sparkles, X } from 'lucide-react';
 import type { AiConfig } from '../services/gemini';
-import { CountStatus, breakLabel, breakTitle, fromDisplayText, gapLabel } from '../utils/pageEditor';
+import { CountStatus, breakLabel, breakTitle, fromDisplayText, gapLabel, tableOversetLabel } from '../utils/pageEditor';
 import type { FrameBreak } from '../types';
-import { handleLineBreakKey } from '../utils/domText';
+import { handleLineBreakKey, handleTablePaste } from '../utils/domText';
 import type { OversetView } from '../utils/overset';
 import type { IntertitleRule } from '../utils/textMarkup';
 import type { BalanceHint } from '../utils/copyfit';
 import { OversetTextarea } from './OversetTextarea';
+import { TableGrid } from './TableGrid';
 import { AiAdjust, FitBox, FitState, MarkupButtons, MarkupNotes, Meter, OversetNote } from './FrameControls';
 
 export interface GalleyOption { label: string; /** Texto del selector: "TEXTO1 · pág. 2". */ text: string }
@@ -29,6 +30,8 @@ interface GalleyProps {
     aiConfig?: AiConfig;
     intertitleRule?: IntertitleRule | null;
     gaps?: Array<{ column: number; lines: number; frameId: number }>;
+    /** Filas de la tabla del texto que no caben en el marco (último render); 0/undefined = caben. */
+    tableOverset?: number;
     /** Viudas, huérfanas y sílabas sueltas del último render (solo notas de cuerpo). */
     breaks?: FrameBreak[];
     /** El texto cambió desde ese render: las líneas sueltas son aproximadas (≈). */
@@ -47,7 +50,7 @@ interface GalleyProps {
  */
 export const GalleyEditor: React.FC<GalleyProps> = ({
     label, options, onSelectLabel, onClose, text, onTextChange, placeholder, forcedBreak, status, overset, fillThreshold, aiConfig,
-    intertitleRule = null, gaps, breaks, breaksApprox = false, fit, balanceHint, style, className = '',
+    intertitleRule = null, gaps, breaks, tableOverset, breaksApprox = false, fit, balanceHint, style, className = '',
 }) => {
     const taRef = useRef<HTMLTextAreaElement>(null);
     const rootRef = useRef<HTMLElement>(null);
@@ -105,6 +108,7 @@ export const GalleyEditor: React.FC<GalleyProps> = ({
                     sharedClassName="p-4 rounded-xl border-2 font-sans leading-relaxed"
                     onChange={e => onTextChange(fromDisplayText(e.target.value))}
                     onKeyDown={e => handleLineBreakKey(e, !!forcedBreak)}
+                    onPaste={handleTablePaste}
                     placeholder={placeholder}
                     spellCheck
                     lang="es"
@@ -125,6 +129,13 @@ export const GalleyEditor: React.FC<GalleyProps> = ({
                             : <>Mayús+Intro: salto de línea dentro del párrafo (<span className="font-bold">↵</span>); Intro crea un párrafo nuevo.</>}
                         {placeholder && !text.trim() && ' El texto gris es solo una guía de la plantilla: no se exporta.'}
                     </p>
+                    <TableGrid text={text} onChange={onTextChange} />
+                    {tableOverset != null && tableOverset > 0 && (
+                        <div className="rounded-lg border border-red-300 bg-red-50 p-2" data-testid="panel-table-overset" role="note">
+                            <p className="text-xs font-bold text-red-800">{tableOversetLabel(tableOverset)}</p>
+                            <p className="text-[11px] text-red-700">La tabla no cabe entera en el marco: acórtala, quita filas o amplía el espacio.</p>
+                        </div>
+                    )}
                     <MarkupNotes label={label} text={text} intertitleRule={intertitleRule} onChange={onTextChange} />
                     {gaps && gaps.length > 0 && (
                         <div className="rounded-lg border border-amber-300 bg-amber-50 p-2 space-y-0.5" data-testid="panel-gaps" role="note">

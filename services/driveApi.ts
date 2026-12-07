@@ -24,10 +24,20 @@ export const findFilesByName = async (folderId: string, fileName: string): Promi
 export const listTemplatesInFolder = async (folderId: string): Promise<Template[]> => {
   const allFiles = await storageManager.listFiles(folderId);
 
-  // Filtrar archivos IDML
-  const idmlFiles = allFiles.filter((file: StorageFile) =>
-    file.name.toLowerCase().endsWith('.idml')
-  );
+  // Plantillas: .idml y/o .designcraft con el mismo nombre forman una sola entrada
+  const idmlFiles = allFiles.filter((file: StorageFile) => /\.idml$/i.test(file.name));
+  const dcFiles = allFiles.filter((file: StorageFile) => /\.designcraft$/i.test(file.name) && !/_final\.designcraft$/i.test(file.name));
+  const dcByBase = new Map<string, StorageFile>(dcFiles.map(f => [f.name.replace(/\.designcraft$/i, '').toLowerCase(), f]));
+  const idmlBases = new Set(idmlFiles.map(f => f.name.replace(/\.idml$/i, '').toLowerCase()));
+  // entradas: cada .idml y los .designcraft sin .idml hermano
+  const entries: Array<{ file: StorageFile; baseName: string; idmlId: string; dcId?: string }> = [
+    ...idmlFiles.map(f => {
+      const baseName = f.name.replace(/\.idml$/i, '');
+      return { file: f, baseName, idmlId: f.id, dcId: dcByBase.get(baseName.toLowerCase())?.id };
+    }),
+    ...dcFiles.filter(f => !idmlBases.has(f.name.replace(/\.designcraft$/i, '').toLowerCase()))
+      .map(f => ({ file: f, baseName: f.name.replace(/\.designcraft$/i, ''), idmlId: '', dcId: f.id })),
+  ];
 
   // Filtrar archivos de imagen (JPG, PNG, WebP)
   const imageFiles = allFiles.filter((file: StorageFile) => {
@@ -54,8 +64,7 @@ export const listTemplatesInFolder = async (folderId: string): Promise<Template[
 
   const templates: Template[] = [];
 
-  for (const idmlFile of idmlFiles) {
-    const baseName = idmlFile.name.replace(/\.idml$/i, '');
+  for (const { file: idmlFile, baseName, idmlId, dcId } of entries) {
     let previewFile: StorageFile | undefined;
     let previewType: 'image' | 'pdf' | undefined;
 
@@ -88,7 +97,8 @@ export const listTemplatesInFolder = async (folderId: string): Promise<Template[
         id: `${idmlFile.id}_${previewFile.id}`,
         name: baseName,
         category: 'Sin categoría',
-        idmlFileId: idmlFile.id,
+        idmlFileId: idmlId,
+        designcraftFileId: dcId,
         previewFileId: previewFile.id,
         previewType: previewType,
       });
@@ -97,7 +107,8 @@ export const listTemplatesInFolder = async (folderId: string): Promise<Template[
         id: idmlFile.id,
         name: baseName,
         category: 'Sin categoría',
-        idmlFileId: idmlFile.id,
+        idmlFileId: idmlId,
+        designcraftFileId: dcId,
         previewFileId: idmlFile.id,
         previewType: undefined,
       });

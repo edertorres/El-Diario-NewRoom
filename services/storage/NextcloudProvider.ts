@@ -271,10 +271,13 @@ export class NextcloudProvider implements StorageProvider {
         });
       } else {
         const mimeType = prop?.getElementsByTagNameNS('DAV:', 'getcontenttype')[0]?.textContent || 'application/octet-stream';
+        const lm = prop?.getElementsByTagNameNS('DAV:', 'getlastmodified')[0]?.textContent;
+        const t = lm ? Date.parse(lm) : NaN;
         results.push({
           id: href,
           name: displayName,
-          mimeType
+          mimeType,
+          ...(Number.isFinite(t) ? { modifiedTime: new Date(t).toISOString() } : {}),
         });
       }
     }

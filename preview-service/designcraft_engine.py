@@ -417,6 +417,10 @@ def _find_script_label(node: ET.Element) -> Optional[str]:
     return None
 
 
+# DesignCraft representa una tabla dentro del texto de la historia con este carácter (3 bytes UTF-8)
+TABLE_MARK = "\ue009"
+
+
 def _idml_story_info(idml_path: Path):
     """Devuelve (orden de historias del designmap, {storyId IDML: etiqueta}, {storyId: texto})."""
     order: List[str] = []
@@ -441,13 +445,21 @@ def _idml_story_info(idml_path: Path):
             if path not in names:
                 continue
             root = ET.fromstring(z.read(path))
-            parts = []
-            for el in root.iter():
-                t = _local(el.tag)
-                if t == "Content":
-                    parts.append(el.text or "")
-                elif t == "Br":
-                    parts.append("\n")
+            parts: List[str] = []
+
+            def walk(node) -> None:
+                for el in node:
+                    t = _local(el.tag)
+                    if t == "Table":
+                        parts.append(TABLE_MARK)  # DesignCraft cuenta cada tabla como U+E009; el texto de sus celdas no es de la historia
+                    elif t == "Content":
+                        parts.append(el.text or "")
+                    elif t == "Br":
+                        parts.append("\n")
+                    else:
+                        walk(el)
+
+            walk(root)
             texts[sid] = "".join(parts)
     return order, labels, texts
 
@@ -456,6 +468,8 @@ def _idml_story_info(idml_path: Path):
 _SYMBOL_FONT = re.compile(r"zapf|dingbats|wingdings|webdings|symbol", re.I)
 # Estilo de carácter del crédito de foto de una leyenda (va al final y no es "cuerpo")
 _CREDIT_STYLE = "CREDITOLEYENDA"
+# Estilos de párrafo de las tablas (los de la plantilla "TABLA…" o los que inyecta la app): su texto no es cuerpo
+_TABLE_PSTYLE = re.compile(r"ParagraphStyle/TABLA\b")
 _OBJECT_MARKS = ("\ufffc", "\x08")  # marcador de objeto anclado dentro de un Content
 
 
@@ -481,6 +495,7 @@ def _story_layout(xml: bytes) -> dict:
     parts: List[str] = []
     pos = [0]
     fixed: List[tuple] = []
+    tables: List[dict] = []
     body_end: List[Optional[int]] = [None]
 
     def add(txt: str) -> tuple:
@@ -489,14 +504,20 @@ def _story_layout(xml: bytes) -> dict:
         pos[0] += len(txt.encode("utf-8"))
         return a, pos[0]
 
-    def csr_visit(csr) -> None:
+    def csr_visit(csr, table_para: bool = False) -> None:
         style = csr.get("AppliedCharacterStyle") or ""
         symbol = bool(_SYMBOL_FONT.search(_csr_font(csr)))
         credit = _CREDIT_STYLE in style
-        anchored = any(_local(c.tag) not in ("Properties", "Content", "Br") for c in csr)
+        anchored = any(_local(c.tag) not in ("Properties", "Content", "Br", "Table") for c in csr)
         for c in csr:
             t = _local(c.tag)
-            if t == "Content":
+            if t == "Table":
+                # la tabla es un carácter (U+E009) que escribe la app, no el usuario: fijo, y no es "cuerpo"
+                a, b = add(TABLE_MARK)
+                fixed.append((a, b))
+                tables.append({"header": int(c.get("HeaderRowCount") or 0), "body": int(c.get("BodyRowCount") or 0),
+                               "footer": int(c.get("FooterRowCount") or 0)})
+            elif t == "Content":
                 txt = c.text or ""
                 a, b = add(txt)
                 if symbol:
@@ -509,26 +530,29 @@ def _story_layout(xml: bytes) -> dict:
                         if ch in _OBJECT_MARKS:
                             fixed.append((off, off + n))
                         off += n
-                    if not credit and not anchored and txt:
+                    if not credit and not anchored and txt and not table_para:
                         body_end[0] = b
             elif t == "Br":
                 add("\n")
 
-    def visit(el) -> None:
+    def visit(el, table_para: bool = False) -> None:
         for c in el:
             t = _local(c.tag)
-            if t == "CharacterStyleRange":
-                csr_visit(c)
+            if t == "ParagraphStyleRange":
+                # párrafos de tabla (título, fuente, filas con tabuladores): texto de la app, no es cuerpo para el sondeo
+                visit(c, bool(_TABLE_PSTYLE.search(c.get("AppliedParagraphStyle") or "")))
+            elif t == "CharacterStyleRange":
+                csr_visit(c, table_para)
             elif t == "Content":
                 add(c.text or "")
             elif t == "Br":
                 add("\n")
             elif t not in ("Properties",):
-                visit(c)
+                visit(c, table_para)
 
     story = next((e for e in root.iter() if _local(e.tag) == "Story"), root)
     visit(story)
-    return {"text": "".join(parts), "body_end": body_end[0], "fixed": fixed}
+    return {"text": "".join(parts), "body_end": body_end[0], "fixed": fixed, "tables": tables}
 
 
 def _story_layouts(idml_path: Path, sids: Iterable[str]) -> Dict[str, dict]:
@@ -566,6 +590,8 @@ def _tracking_sigs(idml_path: Path, sids: Iterable[str]) -> Dict[str, str]:
 
 
 _STORY_PATH = re.compile(r"Stories/Story_[A-Za-z0-9]+\.xml")
+STYLES_PATH = "Resources/Styles.xml"  # con tablas, el cliente envía también los estilos "TABLA…" que la plantilla no trae
+MAX_STYLES_XML = 8 * 1024 * 1024
 MAX_STORY_XML = 2 * 1024 * 1024  # por historia
 MAX_STORIES_TOTAL = 16 * 1024 * 1024
 
@@ -614,13 +640,15 @@ def patch_idml_stories(src: Path, dst: Path, stories: Dict[str, str]) -> set:
     raw: Dict[str, bytes] = {}
     empty: set = set()   # ids de las historias que quedan sin texto
     for path, xml in stories.items():
-        if not isinstance(path, str) or not _STORY_PATH.fullmatch(path):
+        is_styles = path == STYLES_PATH
+        if not isinstance(path, str) or not (is_styles or _STORY_PATH.fullmatch(path)):
             raise ValueError(f"Ruta de historia no válida: {path!r}")
         if not isinstance(xml, str):
             raise ValueError(f"XML no válido para {path}")
         data = xml.encode("utf-8")
-        total += len(data)
-        if len(data) > MAX_STORY_XML or total > MAX_STORIES_TOTAL:
+        if not is_styles:
+            total += len(data)
+        if len(data) > (MAX_STYLES_XML if is_styles else MAX_STORY_XML) or total > MAX_STORIES_TOTAL:
             raise ValueError("Los XML de historias superan el tamaño permitido")
         if b"<!DOCTYPE" in data or b"<!ENTITY" in data:
             raise ValueError(f"{path}: no se admiten DTD ni entidades")
@@ -628,6 +656,11 @@ def patch_idml_stories(src: Path, dst: Path, stories: Dict[str, str]) -> set:
             root = ET.fromstring(data)
         except ET.ParseError as exc:
             raise ValueError(f"{path}: XML mal formado ({exc})")
+        if is_styles:
+            if _local(root.tag) not in ("Styles", "RootStyleGroup") and not any(_local(e.tag) == "RootParagraphStyleGroup" for e in root.iter()):
+                raise ValueError(f"{path}: no es Styles.xml")
+            raw[path] = data
+            continue
         if not any(_local(e.tag) == "Story" for e in root.iter()):
             raise ValueError(f"{path}: no es una historia")
         raw[path] = data
@@ -654,6 +687,8 @@ def patch_idml_stories(src: Path, dst: Path, stories: Dict[str, str]) -> set:
     _, labels, _ = _idml_story_info(dst)
     done = set()
     for path in raw:
+        if path == STYLES_PATH:
+            continue
         sid = path[len("Stories/Story_"):-len(".xml")]
         if sid in labels:
             done.add(norm_label(labels[sid]))
@@ -844,9 +879,92 @@ def _pdf_text_lines(pdf: Path, timeout: int = 20) -> Optional[List[List[tuple]]]
     return pages
 
 
+def _run_script(idml: Path, steps: list) -> list:
+    """Ejecuta pasos (id, params) con `designcraft-cli script --keep-going` (un paso fallido no corta los demás) y devuelve el
+    resultado de cada uno: el dict del comando o {"error": ...}. Se usa para sondear tablas, donde fallar es normal."""
+    import tempfile
+    lines = [f"{cid} {json.dumps(p)}" for cid, p in steps]  # ensure_ascii: sin U+2028 crudo
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, dir=str(idml.parent), encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+        name = f.name
+    try:
+        proc = subprocess.run([DC_BIN, "script", name, "--in", str(idml), "--keep-going"], capture_output=True, text=True, timeout=DC_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise DesignCraftError(f"designcraft-cli superó {DC_TIMEOUT}s")
+    except FileNotFoundError:
+        raise DesignCraftError(f"No se encontró designcraft-cli en {DC_BIN}")
+    finally:
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        raise DesignCraftError((proc.stderr or proc.stdout).strip()[:300] or "script sin salida")
+    res = data.get("results") if isinstance(data, dict) else None
+    return res if isinstance(res, list) else []
+
+
+MAX_TABLE_ROW_PROBES = 400
+
+
+def table_ids(idml: Path, prep: list, tables_by_story: Dict[int, List[dict]], base_id: int) -> Dict[int, List[int]]:
+    """Ids de tabla de DesignCraft por historia: siguen a los de las historias, así que se sondean (`table.goToRow`) y se casan por la
+    historia que informan. `prep` son los pasos previos (relink, textos) para medir con el mismo estado que el render."""
+    nt = sum(len(v) for v in tables_by_story.values())
+    if not nt:
+        return {}
+    ids = list(range(base_id, base_id + nt + 12))
+    found = _run_script(idml, list(prep) + [("table.goToRow", {"row": 1, "table": i}) for i in ids])[len(prep):]
+    owner: Dict[int, int] = {}
+    for i, r in zip(ids, found):
+        if isinstance(r, dict) and "error" not in r and r.get("story") in tables_by_story:
+            owner[i] = r["story"]
+    return {sid: sorted(i for i, o in owner.items() if o == sid) for sid in tables_by_story}
+
+
+def table_rows_geometry(idml: Path, prep: list, tables_by_story: Dict[int, List[dict]], tids: Dict[int, List[int]],
+                        sp_pages: List[dict]) -> Dict[int, dict]:
+    """Geometría de las filas de las tablas ya identificadas (ver `table_ids`)."""
+    steps: list = []
+    plan: List[int] = []
+    for sid, tlist in tables_by_story.items():
+        for t, tid in zip(tlist, tids.get(sid, [])):
+            for sec, n in (("header", t["header"]), ("body", t["body"])):
+                for r in range(1, n + 1):
+                    if len(steps) < MAX_TABLE_ROW_PROBES:
+                        steps.append(("table.goToRow", {"row": r, "section": sec, "table": tid}))
+                        plan.append(sid)
+    out: Dict[int, dict] = {sid: {"rows": 0, "overset": 0, "rects": []} for sid in tables_by_story}
+    if not steps:
+        return {}
+    res = _run_script(idml, list(prep) + steps)[len(prep):]
+    for sid, r in zip(plan, res):
+        if not isinstance(r, dict) or "error" in r:
+            continue
+        out[sid]["rows"] += 1
+        rb = r.get("rowBounds")
+        if rb and r.get("page"):
+            pg, rel = _page_of(rb, sp_pages)
+            if pg is not None and rel:
+                out[sid]["rects"].append((pg, tuple(rel)))
+                continue
+        out[sid]["overset"] += 1
+    return {sid: v for sid, v in out.items() if v["rows"]}
+
+
+def table_geometry(idml: Path, prep: list, tables_by_story: Dict[int, List[dict]], base_id: int, sp_pages: List[dict]) -> Dict[int, dict]:
+    """Dónde cae cada tabla de las historias (la geometría de las filas, vía `table.goToRow`): {id de historia DesignCraft:
+    {"rows": filas totales, "overset": filas que no caben (rowBounds nulo), "rects": [(página plana, (x0, y0, x1, y1) relativo a la
+    página)]}}."""
+    return table_rows_geometry(idml, prep, tables_by_story, table_ids(idml, prep, tables_by_story, base_id), sp_pages)
+
+
 def column_gaps(pdf_lines: List[List[tuple]], pdf_pages: List[int], story_frames: Dict[int, List[int]],
                 frame_items: Dict[int, dict], sp_pages: List[dict], min_lines: int = GAP_MIN_LINES,
-                cols_out: Optional[List[dict]] = None) -> Dict[int, List[dict]]:
+                cols_out: Optional[List[dict]] = None,
+                table_rects: Optional[Dict[int, List[tuple]]] = None) -> Dict[int, List[dict]]:
     """Huecos al pie de columna causados por reglas de separación (conservar con siguiente, líneas juntas...).
 
     Una columna de un marco de cuerpo (multicolumna o enlazado) con el texto terminado antes del pie, mientras la historia
@@ -858,6 +976,9 @@ def column_gaps(pdf_lines: List[List[tuple]], pdf_pages: List[int], story_frames
     Devuelve {id de historia DesignCraft: [{column, lines, frameId}]} solo para las historias analizadas; la columna
     es el número (1-based) dentro de la historia (todas las de todos sus marcos, en orden de enlace).
     `cols_out` (opcional) recibe las columnas con sus líneas ({story, n, frame, page, rect, lines}): lo usa "Ajustar".
+    `table_rects` ({página plana: [(x0, y0, x1, y1)]}, relativos a la página): cajas de las filas de las tablas. Las líneas del
+    PDF dentro de ellas (el texto de las celdas) no cuentan como texto de la historia; cada caja ocupa su sitio en la columna
+    como una "línea" sin palabras (sexto elemento "T", ver copyfit.is_table_line).
     """
     page_pos = {pg: k for k, pg in enumerate(pdf_pages)}
     # columnas: (story, n_columna_en_la_historia, frameId, página, (x0, y0, x1, y1), área)
@@ -884,8 +1005,11 @@ def column_gaps(pdf_lines: List[List[tuple]], pdf_pages: List[int], story_frames
         by_page.setdefault(c["page"], []).append(c)
     for pg, pcols in by_page.items():
         lines = pdf_lines[page_pos[pg]] if page_pos[pg] < len(pdf_lines) else []
+        trects = (table_rects or {}).get(pg, [])
         for ln in lines:
             cx, cy = (ln[0] + ln[2]) / 2, (ln[1] + ln[3]) / 2
+            if any(r[0] - 1 <= cx <= r[2] + 1 and r[1] - 1 <= cy <= r[3] + 1 for r in trects):
+                continue
             best = None
             for c in pcols:
                 x0, y0, x1, y1 = c["rect"]
@@ -895,6 +1019,18 @@ def column_gaps(pdf_lines: List[List[tuple]], pdf_pages: List[int], story_frames
                         best = (area, c)
             if best:
                 best[1]["lines"].append(ln)
+    for pg, rects in (table_rects or {}).items():
+        for r in rects:
+            cx, cy = (r[0] + r[2]) / 2, (r[1] + r[3]) / 2
+            best = None
+            for c in by_page.get(pg, []):
+                x0, y0, x1, y1 = c["rect"]
+                if x0 <= cx <= x1 and y0 - 2 <= cy <= y1 + 2:
+                    area = (x1 - x0) * (y1 - y0)
+                    if best is None or area < best[0]:
+                        best = (area, c)
+            if best:
+                best[1]["lines"].append((r[0], r[1], r[2], r[3], [], "T"))
     if cols_out is not None:
         cols_out.extend(cols)
     out: Dict[int, List[dict]] = {}
@@ -905,7 +1041,7 @@ def column_gaps(pdf_lines: List[List[tuple]], pdf_pages: List[int], story_frames
             continue
         pitches = []
         for c in scols:
-            ys = sorted(l[1] for l in c["lines"])
+            ys = sorted(l[1] for l in c["lines"] if not (len(l) > 5 and l[5] == "T"))
             pitches += [b - a for a, b in zip(ys, ys[1:]) if 4 < b - a < 80]
         story_pitch = statistics.median(pitches) if pitches else None
         used = [i for i, c in enumerate(scols) if c["lines"]]
@@ -914,7 +1050,7 @@ def column_gaps(pdf_lines: List[List[tuple]], pdf_pages: List[int], story_frames
         last_used = used[-1]
         for i, c in enumerate(scols[:last_used]):
             # columnas contiguas en la misma página o ya vistas: se mide la que tiene texto o está vacía antes de la última con texto
-            ys = sorted(l[1] for l in c["lines"])
+            ys = sorted(l[1] for l in c["lines"] if not (len(l) > 5 and l[5] == "T"))
             local = [b - a for a, b in zip(ys, ys[1:]) if 4 < b - a < 80]
             pitch = statistics.median(local) if len(local) >= 2 else (story_pitch or 12.0)
             bottom = max((l[3] for l in c["lines"]), default=c["rect"][1])
@@ -1507,6 +1643,15 @@ def analyze(idml_path, images: Iterable = (), mode: str = "page", fill_threshold
     for d in pending:
         warnings.append(f"No se pudo medir la capacidad de la historia {d} (el relleno no desbordó)")
 
+    # 5b) Tablas: dónde caen y cuántas filas no caben (accesorio: sin ello solo faltan el aviso y el ajuste de las líneas de la tabla)
+    tgeo: Dict[int, dict] = {}
+    tables_by_story = {d: lay["tables"] for d, lay in layouts.items() if lay.get("tables")}
+    if tables_by_story:
+        try:
+            tgeo = table_geometry(idml_path, prep_cmds, tables_by_story, (max(stories) + 1) if stories else 1, sp_pages)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("No se pudo medir la geometría de las tablas: %s", e)
+
     # 6) Frames
     frames = []
     for lab, sid, d in targets:
@@ -1561,6 +1706,10 @@ def analyze(idml_path, images: Iterable = (), mode: str = "page", fill_threshold
             "fillPct": fill,
             "status": status,
         })
+        if d in tgeo:
+            # tablas reales del texto: filas totales y filas que no caben en el marco (avisos "N filas de la tabla no caben")
+            frames[-1]["tableRows"] = tgeo[d]["rows"]
+            frames[-1]["tableOverset"] = tgeo[d]["overset"]
 
     # 6b) Huecos al pie de columna (con el PDF de este render; accesorio: nunca tumba el análisis)
     if gaps:
@@ -1574,7 +1723,11 @@ def analyze(idml_path, images: Iterable = (), mode: str = "page", fill_threshold
                 pdf_pages = all_pos if (pdf and src == pdf_clean) or want_pages is None else list(want_pages)
                 sf = {d: stories[d]["frames"] for _, _, d in targets}
                 cols_all: List[dict] = []
-                found = column_gaps(pdf_lines, pdf_pages, sf, frame_items, sp_pages, cols_out=cols_all)
+                trects: Dict[int, List[tuple]] = {}
+                for g in tgeo.values():
+                    for pg, rect in g["rects"]:
+                        trects.setdefault(pg, []).append(rect)
+                found = column_gaps(pdf_lines, pdf_pages, sf, frame_items, sp_pages, cols_out=cols_all, table_rects=trects)
                 for fr in frames:
                     fr["gaps"] = found.get(fr["storyId"], [])
                     fr["gapPages"] = pdf_pages  # páginas analizadas: los huecos de otras páginas no se tocan

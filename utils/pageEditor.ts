@@ -55,13 +55,16 @@ export const editableText = (text: string, leyenda = false): string => {
 };
 
 /**
+ * Una tabla real no cuenta ni caracteres ni palabras (cada una ocupa su espacio en el marco, ya descontado de la capacidad
+ * medida); una tabla con tabuladores cuenta como el texto que es (sus filas con tabuladores). Título y fuente cuentan.
  * Mismo criterio que el backend (designcraft_engine._fit_capacity): se recorta el texto y se cuentan
  * CARACTERES Unicode (puntos de código: un emoji o una letra con tilde cuentan 1, no los 2 de
  * `String.length` ni los bytes UTF-8); los saltos de línea cuentan como un carácter y las palabras
  * son tramos separados por espacios en blanco.
  */
 export const countText = (text: string, leyenda = false): TextCount => {
-    const t = editableText(text, leyenda).normalize('NFC').trim();
+    // una tabla real (bloque `[tabla]`) es en la historia un marcador de objeto (U+E009): no es texto corrido, no cuenta (como el backend)
+    const t = editableText(text, leyenda).replace(/\uE009/g, '').normalize('NFC').trim();
     let chars = 0;
     for (const _ of t) chars++;
     return { chars, words: t.split(/\s+/).filter(Boolean).length };
@@ -888,6 +891,9 @@ export const describeItem = (item: PanelItem, pageNumber: number | null): string
 /** "Columna 2: hueco de 3 líneas" */
 export const gapLabel = (g: Pick<FrameGap, 'column' | 'lines'>): string =>
     `Columna ${g.column}: hueco de ${g.lines} ${g.lines === 1 ? 'línea' : 'líneas'}`;
+
+/** "3 filas de la tabla no caben" (aviso de la etiqueta del marco y de la galera). */
+export const tableOversetLabel = (n: number): string => `${n} ${n === 1 ? 'fila de la tabla no cabe' : 'filas de la tabla no caben'}`;
 
 /** "viuda en col. 1", "huérfana en col. 3", "sílaba suelta al final" (con "≈ " si el texto cambió desde el render). */
 export const breakLabel = (b: Pick<FrameBreak, 'kind' | 'column'>, approx = false): string =>

@@ -19,7 +19,7 @@ interface UserManualProps {
   onClose: () => void;
 }
 
-type Section = 'preparacion' | 'editor' | 'imagenes' | 'preview' | 'exportacion';
+type Section = 'preparacion' | 'editor' | 'imagenes' | 'preview' | 'exportacion' | 'edicion';
 
 export const UserManual: React.FC<UserManualProps> = ({ isOpen, onClose }) => {
   const [activeSection, setActiveSection] = useState<Section>('preparacion');
@@ -32,6 +32,7 @@ export const UserManual: React.FC<UserManualProps> = ({ isOpen, onClose }) => {
     { id: 'imagenes', title: '3. Manejo de Imágenes', icon: <ImageIcon size={18} /> },
     { id: 'preview', title: '4. Previsualización', icon: <Eye size={18} /> },
     { id: 'exportacion', title: '5. Exportación y Drive', icon: <Download size={18} /> },
+    { id: 'edicion', title: '6. Páginas de la edición', icon: <Cloud size={18} /> },
   ];
 
   const renderContent = () => {
@@ -116,6 +117,7 @@ export const UserManual: React.FC<UserManualProps> = ({ isOpen, onClose }) => {
                   <li>No te preocupes por el orden; puedes poner las etiquetas en cualquier secuencia.</li>
                   <li>Usa **negrita** para resaltar partes importantes (en cualquier marco, varias veces por párrafo); el inyector pone la variante negrita de la fuente y los asteriscos no se imprimen ni se cuentan. Los <code className="bg-white px-1 rounded border border-amber-200">**</code> se emparejan de izquierda a derecha y los espacios pegados a ellos quedan fuera de la negrita. Un <code className="bg-white px-1 rounded border border-amber-200">**</code> sin pareja se imprime como texto y el editor lo resalta en ámbar.</li>
                   <li>Los intertítulos los gobierna la plantilla: si el estilo del cuerpo del texto tiene un estilo GREP (por ejemplo, líneas de hasta 40 caracteres con un estilo de carácter), toda línea que cumple la expresión se convierte sola en intertítulo y pasa al estilo de párrafo que se llame igual que ese estilo de carácter (si no existe, queda en el cuerpo y el GREP la formatea). Sin GREP no hay intertítulos automáticos. Para forzar uno escribe la línea con <code className="bg-white px-1 rounded border border-amber-200">=</code> delante (ej. <code className="bg-white px-1 rounded border border-amber-200">=Petro y la reforma</code>); si una línea cumple la expresión pero no es intertítulo, empieza con <code className="bg-white px-1 rounded border border-amber-200">\</code> (ej. <code className="bg-white px-1 rounded border border-amber-200">\Frase corta</code>).</li>
+                  <li><strong>Tablas:</strong> copia las celdas de Excel, LibreOffice, Google Sheets o una web y pega en el texto (galera, marco o editor de código): se convierte solo en un bloque <code className="bg-white px-1 rounded border border-amber-200">[tabla]…[/tabla]</code>, con las cifras en formato colombiano (<code className="bg-white px-1 rounded border border-amber-200">120.345</code>, <code className="bg-white px-1 rounded border border-amber-200">45,2 %</code>; con el valor crudo de la celda si el portapapeles lo trae). Una fila por línea, celdas separadas por <code className="bg-white px-1 rounded border border-amber-200">|</code> (un <code className="bg-white px-1 rounded border border-amber-200">|</code> literal: <code className="bg-white px-1 rounded border border-amber-200">\|</code>). Una línea <code className="bg-white px-1 rounded border border-amber-200">--- | ---: | ---:</code> marca las filas de encabezado y la alineación (<code className="bg-white px-1 rounded border border-amber-200">---:</code> a la derecha, <code className="bg-white px-1 rounded border border-amber-200">:---:</code> centrada). <code className="bg-white px-1 rounded border border-amber-200">&lt;&lt;</code> combina la celda con la de la izquierda y <code className="bg-white px-1 rounded border border-amber-200">^^</code> con la de arriba; <code className="bg-white px-1 rounded border border-amber-200"># Título</code> pone un título y las líneas sin barra al final son la fuente (cursiva pequeña). El tipo lo decide solo: <em>tabla real</em> si hay encabezado, celdas combinadas o 4 o más columnas, y <em>texto con tabuladores</em> (cifras alineadas a la derecha o por el decimal) para listas cortas de 2 o 3 columnas; se puede forzar con <code className="bg-white px-1 rounded border border-amber-200">[tabla real]</code> o <code className="bg-white px-1 rounded border border-amber-200">[tabla tabuladores]</code> (<code className="bg-white px-1 rounded border border-amber-200">[tabla tabuladores puntos]</code> añade puntos de relleno). Si la plantilla trae estilos con nombre «TABLA…» (estilos de párrafo, de celda y de tabla: TABLA, TABLA TITULO, TABLA ENCABEZADO, TABLA CUERPO, TABLA NUM, TABLA FUENTE, TABLA TABS) se usan los suyos; lo que falte se añade con un diseño por defecto sobrio (sin bordes verticales, filete fino arriba y abajo, encabezado en negrita con filete inferior, filetes grises finos entre filas, letra del cuerpo a 8 pt). En la galera la tabla se ve como una cuadrícula editable. Una tabla real no cuenta en el contador, <strong>Ajustar</strong> no la toca y, si no cabe en el marco, se avisa («N filas de la tabla no caben»).</li>
                   <li>Para evitar una última línea con una sola palabra corta, la inyección une las dos últimas palabras de cada párrafo con un espacio de no separación (se puede desactivar en Reglas IA).</li>
                   <li>El botón <strong>"Validar Documento"</strong> te avisará si has olvidado alguna etiqueta importante o si hay errores de formato antes de exportar.</li>
                 </ul>
@@ -265,7 +267,7 @@ export const UserManual: React.FC<UserManualProps> = ({ isOpen, onClose }) => {
                   <h4 className="font-bold text-gray-900">Enviar a Diagramación</h4>
                 </div>
                 <p className="text-xs text-gray-600 leading-relaxed">
-                  Sube el IDML, un archivo <strong>.designcraft</strong> con el mismo contenido (mismo nombre base) y las imágenes directamente a la carpeta compartida en Google Drive; la exportación local no cambia. Los ajustes de <strong>Ajustar</strong> siempre se aplican; si el texto de una nota cambió desde que se ajustó, antes de subir se abre un aviso con las notas afectadas y eliges <em>Ajustar ahora y exportar</em> (escalón A, sin IA; al terminar se avisa de las que sigan con sobra o falta de texto), <em>Exportar así</em> (con el ajuste anterior como aproximación) o <em>Cancelar</em>. Las fotos del .designcraft quedan vinculadas por nombre a su carpeta: ábrelo con las fotos al lado. Si falla la conversión a .designcraft el IDML ya queda subido y se avisa. Registra automáticamente quién hizo el cambio.
+                  Sube el IDML, un archivo <strong>.designcraft</strong> con el mismo contenido (mismo nombre base) y las imágenes directamente a la carpeta compartida en Google Drive (si abriste una página desde la carpeta de la edición, va a esa carpeta sin pedir destino y con los nombres <strong>…_final</strong>); la exportación local no cambia. Los ajustes de <strong>Ajustar</strong> siempre se aplican; si el texto de una nota cambió desde que se ajustó, antes de subir se abre un aviso con las notas afectadas y eliges <em>Ajustar ahora y exportar</em> (escalón A, sin IA; al terminar se avisa de las que sigan con sobra o falta de texto), <em>Exportar así</em> (con el ajuste anterior como aproximación) o <em>Cancelar</em>. Las fotos del .designcraft quedan vinculadas por nombre a su carpeta: ábrelo con las fotos al lado. Si falla la conversión a .designcraft el IDML ya queda subido y se avisa. Registra automáticamente quién hizo el cambio.
                 </p>
               </div>
               <div className="p-4 border-2 border-indigo-100 rounded-xl bg-white hover:border-indigo-200 transition-colors">
@@ -283,6 +285,48 @@ export const UserManual: React.FC<UserManualProps> = ({ isOpen, onClose }) => {
               <p className="text-xs text-red-800">
                 <strong>Importante:</strong> El proceso de inyección no modifica el diseño original, solo reemplaza el texto y actualiza los vínculos de imagen.
               </p>
+            </div>
+          </div>
+        );
+      case 'edicion':
+        return (
+          <div className="space-y-6" data-testid="manual-edicion">
+            <h3 className="text-xl font-bold text-gray-900 flex items-center gap-2">
+              <Cloud className="text-indigo-600" /> Trabajar una página de la edición
+            </h3>
+            <p className="text-gray-600 leading-relaxed">
+              En la unidad compartida hay una carpeta por edición (<code className="bg-gray-100 px-1 rounded">JUEVES_2026_12_03</code>) y dentro una carpeta por página (<code className="bg-gray-100 px-1 rounded">07. ES NOTICIA</code>).
+              Con ellas no tienes que buscar la plantilla ni elegir dónde guardar: la app lo hace por ti.
+            </p>
+            <div className="bg-indigo-50 border-l-4 border-indigo-500 p-4 rounded-r-lg">
+              <h4 className="font-bold text-indigo-900 mb-2">Paso a paso</h4>
+              <ol className="list-decimal list-inside space-y-2 text-indigo-800 text-sm">
+                <li>Inicia sesión con Google. En la pantalla de carga aparece <strong>Abrir página de la edición</strong>.</li>
+                <li>Elige la <strong>edición</strong> (por defecto, la próxima que exista) y pulsa tu <strong>página</strong>. No salen crucigrama, clasificados ni la portada falsa paga: esas páginas no se hacen aquí.</li>
+                <li>Si el maquetador ya dejó la maquetación en la carpeta (un archivo <code>.designcraft</code> que no termina en <code>_final</code>), se abre sola. Si hay varias, se abre la más reciente y te avisa de las otras.</li>
+                <li>Si la carpeta no tiene maquetación, se abre la galería: elige una plantilla y pulsa <strong>Guardar copia en la carpeta de la página</strong> (queda como <code>07_ES_NOTICIA.designcraft</code>) para que el maquetador la ajuste.</li>
+                <li>El <strong>folio</strong> (número de página, sección y fecha) se rellena solo con el nombre de las carpetas.</li>
+                <li>Escribe y ajusta como siempre. <strong>Enviar a Drive</strong> sube directamente a la carpeta de la página, sin pedirte destino: <code>07_ES_NOTICIA_final.idml</code>, <code>07_ES_NOTICIA_final.designcraft</code> y las fotos <code>.jpg</code>. Si hay notas con el ajuste desactualizado se te avisa antes, igual que siempre.</li>
+              </ol>
+            </div>
+            <div className="p-4 border-2 border-green-100 rounded-xl bg-white space-y-2">
+              <h4 className="font-bold text-gray-900">Cada página tiene su propio borrador</h4>
+              <p className="text-xs text-gray-600 leading-relaxed">
+                El texto, los ajustes de <strong>Ajustar</strong> y la edición a la que pertenece se guardan por página y fecha en tu navegador: puedes pasar de la 06 a la 07 y volver sin que se mezclen los textos.
+                Las fotos que asignes no se guardan al cerrar la pestaña (se conservan mientras no recargues); se suben al exportar.
+              </p>
+            </div>
+            <div className="p-4 border-2 border-amber-100 rounded-xl bg-white space-y-2">
+              <h4 className="font-bold text-gray-900">Si el maquetador cambia la página mientras escribes</h4>
+              <p className="text-xs text-gray-600 leading-relaxed">
+                La app revisa la carpeta cuando vuelves a la pestaña y cada pocos minutos; también puedes pulsar <strong>Revisar maquetación</strong>.
+                Si hay una versión más nueva aparece el aviso <strong>Actualizar maquetación</strong>. Al aceptar se carga la nueva maquetación y se conservan tu texto y tus fotos (por etiqueta) y tus ajustes.
+                Un informe te dice qué etiquetas ya no existen (su texto no se pierde: sigue en el editor de texto, pero no sale en la página), qué marcos cambiaron de tamaño (su ajuste queda obsoleto: vuelve a pulsar Ajustar) y qué marcos son nuevos.
+              </p>
+            </div>
+            <div className="flex items-start gap-3 bg-amber-50 p-4 rounded-lg text-amber-800 text-sm">
+              <Info className="shrink-0" size={18} />
+              <p>Las opciones de siempre (galería de plantillas, archivo local) siguen en la misma pantalla para quien no use las carpetas de edición.</p>
             </div>
           </div>
         );

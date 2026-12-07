@@ -6,6 +6,8 @@ import { unwrapEmptyFrames, isEmptyText } from '../utils/textWrap';
 import { applyFitToXml, fitMatches, type StoryFit } from '../utils/copyfit';
 import { adaptStaleFit } from '../utils/staleFit';
 import { loadFits, saveFits, templateId } from '../utils/fitStore';
+import { findTableBlocks } from '../utils/tables';
+import { detectTableStyles, injectTableStyles, needsInjection, tableParagraphsXml, type TableStyleSetup } from '../utils/tableXml';
 import { IDMLSpread, IDMLStory, TextFrame, ImageFrame, IDMLParagraph, IDMLCharacterRange, IDMLPage, GenericFrame } from '../types';
 
 const parser = typeof DOMParser !== 'undefined' ? new DOMParser() : null;
@@ -37,6 +39,9 @@ export class IDMLEngine {
   private originalFileName: string = "document.idml";
   private originalBuffer: ArrayBuffer | null = null;
   public styles: any = {};
+  /** Resources/Styles.xml tal como vino en la plantilla (las tablas inyectan sus estilos sobre una copia; ver tableStylesXml). */
+  private stylesXml = '';
+  private tableSetup: TableStyleSetup | null = null;
   public fonts: any[] = [];
   public swatches: any[] = [];
   public pageSettings: { width: number, height: number, zeroPoint?: { x: number, y: number } } = { width: 595.275590551181, height: 841.889763779528, zeroPoint: { x: 0, y: 0 } };
@@ -124,8 +129,10 @@ export class IDMLEngine {
       this.stories.clear();
       this.spreads.clear();
       this.styles = {};
+      this.stylesXml = '';
+      this.tableSetup = null;
       // los ajustes de "Ajustar" son de cada plantilla: se restauran los guardados para esta (mismo nombre y tamaño)
-      this.fitsKey = templateId(file.name, buffer.byteLength);
+      this.fitsKey = this.fitsScope ?? templateId(file.name, buffer.byteLength);
       this.fits = loadFits(this.fitsKey);
       this.fonts = [];
       this.swatches = [];
@@ -183,6 +190,7 @@ export class IDMLEngine {
     const stylesEntry = zip.file("Resources/Styles.xml");
     if (stylesEntry) {
       const xml = await stylesEntry.async("string");
+      this.stylesXml = xml;
       const doc = this.getParser().parseFromString(xml, "application/xml");
 
       const extractStyleAttrs = (elem: Element) => {
@@ -1028,8 +1036,55 @@ export class IDMLEngine {
   /** Ajustes de "Ajustar" por etiqueta normalizada; valen solo mientras el texto de la historia sea aquel para el que se calcularon. */
   private fits: Record<string, StoryFit> = {};
   private fitsKey = '';
+  /** Clave de los ajustes que se impone a la siguiente `loadFile` (borrador de una página de edición); null = la de la plantilla (nombre + tamaño). */
+  private fitsScope: string | null = null;
+  setFitsScope(key: string | null) { this.fitsScope = key; }
   setCopyfits(fits: Record<string, StoryFit>): void { this.fits = { ...fits }; saveFits(this.fitsKey, this.fits); }
   getCopyfits(): Record<string, StoryFit> { return { ...this.fits }; }
+
+  /** Estilo de párrafo de cuerpo del documento (el de la historia TEXTO… más larga), para derivar el diseño por defecto de las tablas. */
+  private documentBodyStyle(): string | null {
+    let best: string | null = null, bestN = -1;
+    for (const st of this.stories.values()) {
+      if (!/^TEXTO/.test((st.scriptLabel ?? '').toUpperCase())) continue;
+      const n = st.paragraphs?.length ?? 0;
+      const d = this.dominantParagraphStyle(st.paragraphs);
+      if (d && n > bestN) { best = d; bestN = n; }
+    }
+    return best;
+  }
+
+  /** Estilos de tabla del documento: los "TABLA…" de la plantilla o los por defecto (una sola vez por plantilla). */
+  private getTableSetup(): TableStyleSetup {
+    if (!this.tableSetup) this.tableSetup = detectTableStyles(this.stylesXml, this.documentBodyStyle());
+    return this.tableSetup;
+  }
+
+  /** Ancho (pt) de una columna del marco de la historia (el primero que la contiene). */
+  private columnWidthOf(story: IDMLStory): number {
+    for (const sp of this.spreads.values()) {
+      const f = sp.frames.find(fr => normalizeId(fr.storyId) === normalizeId(story.id));
+      if (!f) continue;
+      const cols = Math.max(1, f.columnCount ?? 1);
+      const w = (f.width ?? Math.abs((f.bounds?.[3] ?? 0) - (f.bounds?.[1] ?? 0))) || 0;
+      const cw = (w - (cols - 1) * (f.columnGutter ?? 12)) / cols;
+      if (cw >= 40) return Math.round(cw * 100) / 100;
+    }
+    return 150;
+  }
+
+  /** ¿Alguno de los textos lleva un bloque `[tabla]`? */
+  private textsHaveTables(texts: Iterable<string>): boolean {
+    for (const t of texts) if (t && t.includes('[tabla') && findTableBlocks(t).length > 0) return true;
+    return false;
+  }
+
+  /** Styles.xml con los estilos de tabla que faltan en la plantilla (o el original si no hay ninguna tabla). */
+  private tableStylesXml(withTables: boolean): string {
+    if (!this.stylesXml) return '';
+    const setup = this.getTableSetup();
+    return withTables && needsInjection(setup) ? injectTableStyles(this.stylesXml, setup) : this.stylesXml;
+  }
 
   /** XML de la historia con el texto dado y, si hay un ajuste de tracking vigente para ese texto, con él aplicado. */
   private getUpdatedStoryXml(story: IDMLStory, newText: string, withFit = true): string {
@@ -1239,7 +1294,20 @@ export class IDMLEngine {
     const paras = parseMarkup(newText, { leyenda: !!isLeyenda, rule });
     const runtsOn = !isLeyenda && (this.avoidRuntsOverride ?? getAvoidRunts())
       && isRuntBodyStory(story.scriptLabel, story.paragraphs?.[0]?.appliedStyle);
+    let tableSeq = 0;
+    let prevTable = false;
     for (const para of paras) {
+      const afterTable = prevTable;
+      prevTable = para.kind === 'table';
+      if (para.kind === 'table' && para.table) {
+        // Tabla: sus párrafos (título, la <Table> en el suyo, fuente) o filas con tabuladores; los índices de párrafo
+        // de Ajustar no la tocan (no es candidata: estilo propio y contiene <Table>, ver copyfit.paragraphFacts)
+        const id = `tb${normalizeId(story.id).replace(/[^A-Za-z0-9]/g, '')}_${++tableSeq}`;
+        const xml = tableParagraphsXml(para.table.model, { setup: this.getTableSetup(), columnWidth: this.columnWidthOf(story), id, afterTable });
+        const frag = this.getParser().parseFromString(`<r>${xml}</r>`, 'application/xml');
+        for (const n of Array.from(frag.documentElement.childNodes)) storyNode.appendChild(doc.importNode(n, true));
+        continue;
+      }
       if (para.kind === 'intertitle' && intertitleStyle) {
         const pRange = this.createParagraphRange(doc, para.text, null, basePTemplate, null, intertitleStyle);
         storyNode.appendChild(pRange);
@@ -1462,6 +1530,7 @@ export class IDMLEngine {
     for (const story of currentStories) {
       updatesMap.set(normalizeId(story.id), story);
     }
+    let anyTables = false;
     const emptyStories = new Set<string>();   // historias etiquetadas que quedan sin texto: sus marcos pierden el ceñido (ver utils/textWrap)
     for (const originalStory of Array.from(this.stories.values())) {
       if (!originalStory.scriptLabel) continue;
@@ -1475,7 +1544,10 @@ export class IDMLEngine {
       const updatedXml = this.getUpdatedStoryXml(originalStory, newContent);
       this.zip.file(originalStory.name, updatedXml);
       if (isEmptyText(newContent)) emptyStories.add(normalizeId(originalStory.id));
+      if (!anyTables && this.textsHaveTables([newContent])) anyTables = true;
     }
+    // estilos de las tablas (los que la plantilla no trae); sin tablas se restituye el Styles.xml original
+    if (this.stylesXml) this.zip.file('Resources/Styles.xml', this.tableStylesXml(anyTables));
     if (this.automaticRelink.enabled) {
       const destFolder = this.automaticRelink.destinationFolder || ".";
       const relativeBase = destFolder === "." || destFolder === "" ? "file:" : `file:${destFolder}/`;
@@ -1532,6 +1604,8 @@ export class IDMLEngine {
       if (text === undefined) continue;
       out[story.name] = this.getUpdatedStoryXml(story, text, opts.withFit !== false);
     }
+    // con tablas, el render necesita también los estilos que la plantilla no trae (Resources/Styles.xml, tras las historias)
+    if (this.stylesXml && this.textsHaveTables(byTag.values()) && needsInjection(this.getTableSetup())) out['Resources/Styles.xml'] = this.tableStylesXml(true);
     return out;
   }
 

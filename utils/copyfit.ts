@@ -10,6 +10,7 @@
  * objetos anclados, no cuentan).
  */
 
+import { findTableBlocks } from './tables';
 import { getAvoidRunts } from './typography';
 import type { FrameBreak } from '../types';
 
@@ -216,6 +217,7 @@ export const dominantParagraphStyle = (xml: string): string => {
     const weight = new Map<string, number>();
     for (const [a, b] of paragraphSpans(xml)) {
         const body = xml.slice(a, b);
+        if (body.includes('<Table ')) continue; // el párrafo de una tabla no es cuerpo ni pesa en el estilo dominante
         const style = _unesc(/AppliedParagraphStyle="([^"]*)"/.exec(body.slice(0, body.indexOf('>') + 1))?.[1] ?? '');
         let len = 0;
         for (const m of body.matchAll(/<Content>([\s\S]*?)<\/Content>/g)) len += _unesc(m[1]).length;
@@ -235,8 +237,12 @@ export const isBodyStory = (originalXml: string | undefined | null, label = ''):
 };
 
 /** El texto tiene algún párrafo candidato (cuerpo con texto suficiente, sin objetos anclados). */
-export const hasFitParagraphs = (text: string): boolean =>
-    (text ?? '').split(/\r?\n/).some(p => p.trim().length >= FIT_MIN_CHARS && !p.includes('\uFFFC'));
+export const hasFitParagraphs = (text: string): boolean => {
+    const lines = (text ?? '').split(/\r?\n/);
+    const inTable = new Set<number>();
+    for (const b of findTableBlocks(text ?? '')) for (let i = b.first; i <= b.last; i++) inTable.add(i);
+    return lines.some((p, i) => !inTable.has(i) && p.trim().length >= FIT_MIN_CHARS && !p.includes('\uFFFC'));
+};
 
 export interface FitButtonInput {
     /** Estado del contador del marco (utils/pageEditor.classifyCount): over = sobra, short = falta (< fillThreshold). */
