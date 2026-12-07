@@ -5,7 +5,7 @@
  *   - retoques por párrafo (tracking propio y "líneas juntas"): solo en los párrafos que no cambiaron, identificados por el
  *     HASH DE SU TEXTO (no por índice: insertar un párrafo desplaza los índices).
  * Los ajustes guardados sin hash por párrafo (versiones anteriores, localStorage) aplican solo uniforme + escala.
- * Es una aproximación ("≈ ajuste anterior"): el reajuste en segundo plano o al exportar lo recalcula para el texto exacto.
+ * Es una aproximación ("≈ ajuste anterior"): solo "Ajustar" (a demanda, o desde el aviso al exportar) lo recalcula para el texto exacto.
  */
 import { dominantParagraphStyle, paragraphSpans, textHash, FIT_MIN_CHARS, type CopyfitResult, type StoryFit } from './copyfit';
 

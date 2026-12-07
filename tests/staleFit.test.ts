@@ -1,12 +1,10 @@
-// Ajuste obsoleto como punto de partida, reajuste automático y "no proponer intertítulo si el problema era sobrante".
+// Ajuste obsoleto como punto de partida, sin reajuste automático y "no proponer intertítulo si el problema era sobrante".
 // Ejecutar: npx tsx tests/staleFit.test.ts
 import assert from 'node:assert/strict';
-import { applyFitToXml, fitMatches, fitStamp, paragraphSpans, textHash, type StoryFit } from '../utils/copyfit.ts';
+import { applyFitToXml, fitMatches, shouldShowFit, fitStamp, paragraphSpans, textHash, type StoryFit } from '../utils/copyfit.ts';
 import { adaptStaleFit, fitParaMeta, paragraphFacts } from '../utils/staleFit.ts';
-import { AutoRefit } from '../utils/autoRefit.ts';
 import { DraftStore } from '../utils/pageEditor.ts';
 import { proposalDeficit, deficitOf } from '../utils/fitSteps.ts';
-import { getAutoRefit, setAutoRefit } from '../utils/typography.ts';
 
 const LONG = (n: number) => `Este es el párrafo número ${n} del cuerpo de la nota y tiene texto de sobra para ser candidato al ajuste tipográfico.`;
 const psr = (style: string, text: string, tracking?: number) =>
@@ -107,83 +105,6 @@ assert.deepEqual(fitBase.styleBase, { 'ParagraphStyle/Cuerpo': -15 });
   assert.ok(st2.getStaleFit('T'));
 }
 
-// ---------- reajuste automático: disparo y cancelación (temporizador simulado) ----------
-{
-  let now = 0;
-  const timers: Array<{ at: number; fn: () => void; id: number }> = [];
-  let nextId = 1;
-  const clock = {
-    setTimer: (fn: () => void, ms: number) => { const t = { at: now + ms, fn, id: nextId++ }; timers.push(t); return t.id; },
-    clearTimer: (h: unknown) => { const i = timers.findIndex(t => t.id === h); if (i >= 0) timers.splice(i, 1); },
-    advance: (ms: number) => {
-      const end = now + ms;
-      for (;;) {
-        const due = timers.filter(t => t.at <= end).sort((a, b) => a.at - b.at)[0];
-        if (!due) break;
-        timers.splice(timers.indexOf(due), 1); now = due.at; due.fn();
-      }
-      now = end;
-    },
-  };
-  const state = { enabled: true, stale: new Set<string>(), text: {} as Record<string, string>, ready: true, busy: false };
-  const runs: Array<{ key: string; sig: string; abort: () => boolean; resolve: () => void }> = [];
-  const mk = () => new AutoRefit({
-    delayMs: 4000, ...clock,
-    enabled: () => state.enabled, isStale: k => state.stale.has(k), signature: k => state.text[k] ?? '',
-    viewReady: () => state.ready, isBusy: () => state.busy,
-    run: token => new Promise<void>(res => { runs.push({ key: token.key, sig: token.sig, abort: () => token.controller.signal.aborted, resolve: () => { state.stale.delete(token.key); res(); } }); }),
-  });
-  const flush = () => new Promise(r => setTimeout(r, 0));
-
-  // no dispara hasta que pasan `delay` sin cambios; escribir de nuevo reinicia la espera
-  let a = mk();
-  state.stale.add('T1'); state.text.T1 = 'a';
-  a.notify('T1');
-  clock.advance(3000); assert.equal(runs.length, 0);
-  state.text.T1 = 'ab'; a.notify('T1');
-  clock.advance(3000); assert.equal(runs.length, 0, 'escribir reinició la espera');
-  clock.advance(1000); assert.equal(runs.length, 1, 'a los 4 s sin cambios corre'); assert.equal(runs[0].sig, 'ab');
-  // no en paralelo para la misma nota
-  a.notify('T1'); a.ensure('T1'); clock.advance(10000); assert.equal(runs.length, 1, 'no lanza otro mientras corre');
-  // si el redactor escribe mientras corre, se cancela
-  state.text.T1 = 'abc'; a.notify('T1');
-  assert.equal(runs[0].abort(), true, 'cancelado al escribir');
-  runs[0].resolve(); state.stale.add('T1'); await flush();
-  clock.advance(4000); assert.equal(runs.length, 2, 'tras cancelar se reprograma para el texto nuevo'); assert.equal(runs[1].sig, 'abc');
-  runs[1].resolve(); await flush();
-  clock.advance(60000); assert.equal(runs.length, 2, 'ya vigente: no corre más');
-  a.dispose();
-
-  // esperas: vista sin actualizar / Ajustar manual en curso
-  runs.length = 0; a = mk(); state.stale.add('T1'); state.text.T1 = 'x'; state.ready = false;
-  a.notify('T1'); clock.advance(4000); assert.equal(runs.length, 0, 'la vista aún no se actualizó');
-  state.ready = true; clock.advance(2000); assert.equal(runs.length, 1, 'cuando la vista está al día, corre');
-  runs[0].resolve(); await flush(); a.dispose();
-  runs.length = 0; a = mk(); state.stale.add('T1'); state.text.T1 = 'y'; state.busy = true;
-  a.notify('T1'); clock.advance(5000); assert.equal(runs.length, 0, 'hay un Ajustar manual en curso');
-  state.busy = false; clock.advance(2000); assert.equal(runs.length, 1); runs[0].resolve(); await flush(); a.dispose();
-
-  // una sola a la vez en total (el backend ya serializa: no se le apilan peticiones); la otra espera
-  runs.length = 0; a = mk(); state.stale.add('T1'); state.stale.add('T2'); state.text.T1 = 'p'; state.text.T2 = 'q';
-  a.notify('T1'); a.notify('T2'); clock.advance(4000);
-  assert.equal(runs.length, 1, 'solo una nota a la vez'); runs[0].resolve(); await flush(); clock.advance(4000);
-  assert.equal(runs.length, 2); assert.notEqual(runs[0].key, runs[1].key); runs[1].resolve(); await flush(); a.dispose();
-
-  // desactivado: nunca; y un texto ya intentado (no mejoró) no se repite
-  runs.length = 0; a = mk(); state.enabled = false; state.stale.add('T1'); state.text.T1 = 'z';
-  a.notify('T1'); clock.advance(60000); assert.equal(runs.length, 0, 'desactivado'); state.enabled = true;
-  a.notify('T1'); clock.advance(4000); assert.equal(runs.length, 1);
-  runs[0].resolve(); state.stale.add('T1'); await flush(); // terminó pero la nota sigue obsoleta (no hubo mejora)
-  clock.advance(60000); assert.equal(runs.length, 1, 'mismo texto: no hay bucle de reintentos'); a.dispose();
-}
-// ajuste de activación: activado por defecto
-{
-  const mem = new Map<string, string>();
-  (globalThis as any).localStorage = { getItem: (k: string) => mem.get(k) ?? null, setItem: (k: string, v: string) => void mem.set(k, v), removeItem: (k: string) => void mem.delete(k) };
-  assert.equal(getAutoRefit(), true); setAutoRefit(false); assert.equal(getAutoRefit(), false); setAutoRefit(true); assert.equal(getAutoRefit(), true);
-  delete (globalThis as any).localStorage;
-}
-
 // ---------- no se propone intertítulo cuando el problema era sobrante ----------
 {
   const m = (o: Partial<Record<string, number>>) => ({ holes: 0, overset: 0, overLines: 0, emptyLast: 0, cpl: 25, lastFill: 0.5, lines: 70, ...o }) as any;
@@ -196,5 +117,17 @@ assert.deepEqual(fitBase.styleBase, { 'ParagraphStyle/Cuerpo': -15 });
   assert.equal(proposalDeficit(m({ emptyLast: 3 }), m({ emptyLast: 3 }))?.kind, 'short');
   // sin `before` se comporta como deficitOf
   assert.deepEqual(proposalDeficit(undefined, m({ emptyLast: 1 })), deficitOf(m({ emptyLast: 1 })));
+}
+console.log('staleFit OK');
+
+// ---------- el botón Ajustar se muestra con el ajuste desactualizado aunque la nota parezca cuadrar ----------
+{
+  const i = { state: 'fit' as const, hasGaps: false, eligible: true, hasFit: false, done: false };
+  assert.equal(shouldShowFit(i), false, 'cuadra y sin ajuste previo: no hace falta');
+  assert.equal(shouldShowFit({ ...i, stale: true }), true, 'ajuste desactualizado: visible');
+  assert.equal(shouldShowFit({ ...i, stale: true, hasFit: true }), false);
+  // sin llamadas al servidor: staleFit / PageEditor ya no importan nada de reajuste automático
+  const { readFileSync } = await import('node:fs');
+  for (const f of ['components/PageEditor.tsx', 'utils/typography.ts']) assert.doesNotMatch(readFileSync(new URL('../' + f, import.meta.url), 'utf8'), /AutoRefit|idml_auto_refit/, f);
 }
 console.log('staleFit OK');

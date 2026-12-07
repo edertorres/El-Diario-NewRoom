@@ -251,6 +251,8 @@ export interface FitButtonInput {
     hasFit: boolean;
     /** Líneas libres al pie de la última columna aunque el contador diga "cabe" (medida del render): el ajuste ±10 llega ahí. */
     emptyLast?: number | null;
+    /** Ajuste desactualizado (se muestra "≈ ajuste anterior"): el botón se muestra aunque la nota parezca cuadrar. */
+    stale?: boolean;
     /** Ya se calculó para el texto actual (sea cual sea el resultado). */
     done: boolean;
     busy?: boolean;
@@ -258,7 +260,7 @@ export interface FitButtonInput {
 
 /** Se muestra el botón "Ajustar" del marco: lo necesita (sobra, falta, huecos o líneas sueltas) y aún no está ajustado. */
 export const shouldShowFit = (i: FitButtonInput): boolean =>
-    i.eligible && !i.hasFit && i.state !== 'empty' && (!!i.busy || (!i.done && (i.state === 'over' || i.state === 'short' || i.hasGaps || !!i.hasBreaks || (i.emptyLast ?? 0) >= 1)));
+    i.eligible && !i.hasFit && i.state !== 'empty' && (!!i.busy || (!i.done && (!!i.stale || i.state === 'over' || i.state === 'short' || i.hasGaps || !!i.hasBreaks || (i.emptyLast ?? 0) >= 1)));
 
 
 // --------------------------------------------------------------------------- //

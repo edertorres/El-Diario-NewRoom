@@ -40,17 +40,3 @@ export const getGalleySplit = (): number => {
 export const setGalleySplit = (ratio: number): void => {
     try { globalThis.localStorage?.setItem(KEY_GALLEY_SPLIT, String(Math.round(ratio * 1000) / 1000)); } catch { /* sin almacenamiento */ }
 };
-
-/**
- * Reajuste automático en segundo plano de las notas con ajuste obsoleto (ver utils/autoRefit.ts): activado por defecto; se
- * puede apagar si molesta (localStorage `idml_auto_refit` = '0').
- */
-const KEY_AUTO_REFIT = 'idml_auto_refit';
-
-export const getAutoRefit = (): boolean => {
-    try { return globalThis.localStorage?.getItem(KEY_AUTO_REFIT) !== '0'; } catch { return true; }
-};
-
-export const setAutoRefit = (on: boolean): void => {
-    try { globalThis.localStorage?.setItem(KEY_AUTO_REFIT, on ? '1' : '0'); } catch { /* sin almacenamiento */ }
-};

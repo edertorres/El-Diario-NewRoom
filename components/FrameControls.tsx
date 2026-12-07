@@ -21,8 +21,8 @@ export interface FitState {
     hasFit: boolean;
     /** Ajuste obsoleto aplicado como aproximación ("≈ ajuste anterior"): el texto cambió desde Ajustar. */
     approx?: boolean;
-    /** El reajuste automático en segundo plano está activado. */
-    auto?: boolean;
+    /** El ajuste está desactualizado o la nota no cuadra: el botón Ajustar se destaca. */
+    needs?: boolean;
     canRun: boolean;
     /** Resultado de la última pulsación y si fue bueno (verde) o no (ámbar). */
     message?: string;
@@ -191,7 +191,8 @@ export const FitBox: React.FC<{ fit: FitState; inline?: boolean }> = ({ fit, inl
     <div className={inline ? 'flex flex-wrap items-center gap-x-3 gap-y-1' : 'space-y-2 rounded-xl border border-gray-200 bg-gray-50/70 p-3'} data-testid="fit-box">
         <div className="flex flex-wrap items-center gap-2">
             <button type="button" onClick={fit.onFit} disabled={fit.busy || !fit.canRun} data-testid="fit-run"
-                className="px-3 py-2 rounded-lg text-xs font-bold flex items-center gap-1.5 bg-gray-800 text-white hover:bg-gray-900 disabled:opacity-40 transition-all active:scale-95"
+                className={`px-3 py-2 rounded-lg text-xs font-bold flex items-center gap-1.5 text-white disabled:opacity-40 transition-all active:scale-95 ${fit.needs ? 'bg-indigo-600 hover:bg-indigo-700 ring-2 ring-amber-400' : 'bg-gray-800 hover:bg-gray-900'}`}
+                data-needs={fit.needs ? '1' : undefined}
                 title="Ajusta sin cambiar el texto ni el cuerpo de letra: primero tracking uniforme en toda la nota (±0,01 em) y retoque por párrafo, luego escala horizontal 98-102 % y reglas de líneas juntas más laxas donde hay un hueco. Si aún falta o sobra texto propone un intertítulo y, después, cambios con IA">
                 {fit.busy ? <Loader2 size={14} className="animate-spin" /> : <AlignJustify size={14} />} Ajustar
             </button>
@@ -209,7 +210,7 @@ export const FitBox: React.FC<{ fit: FitState; inline?: boolean }> = ({ fit, inl
         {!fit.busy && fit.proposalSummary && <p className="text-xs font-black text-indigo-800" data-testid="fit-next-step">{fit.proposalSummary}</p>}
         {!fit.hasFit && fit.approx && (
             <p className="text-xs font-bold text-amber-800" role="status" data-testid="fit-approx-note">
-                {fit.busy ? '≈ ajuste anterior: reajustando…' : `≈ ajuste anterior: el texto cambió desde Ajustar${fit.auto ? '; se reajusta solo en unos segundos.' : '; pulsa Ajustar para recalcularlo.'}`}
+                {fit.busy ? '≈ ajuste anterior: ajustando…' : '≈ ajuste anterior: el texto cambió desde Ajustar; pulsa Ajustar para recalcularlo.'}
             </p>
         )}
         {!fit.busy && !fit.message && fit.hasFit && <p className="text-xs font-bold text-green-700" role="status">Ajuste aplicado al texto actual.</p>}

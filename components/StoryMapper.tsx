@@ -3,6 +3,7 @@ import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import { IDMLStory, IDMLSpread, ImageFrame, UploadedImage, AnalysisResult, FrameAnalysis } from '../types';
 import { idmlEngine, imageLinkName } from '../services/idmlEngine';
 import { refitStaleFits, describeRefit } from '../services/refit';
+import { staleNoteLabels, describeStaleNote } from '../utils/refitSummary';
 import { rewriteContent, smartTrim, AiConfig } from '../services/gemini';
 import { uploadFile } from '../services/driveApi';
 import { getDriveConfig, getAppConfig } from '../services/driveService';
@@ -122,6 +123,8 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
   const [isFullScreen, setIsFullScreen] = useState(false);
   const [showDestinationSelector, setShowDestinationSelector] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
+  // Aviso previo a exportar a Drive/Nextcloud: notas con el ajuste desactualizado y la decisión del usuario
+  const [staleExport, setStaleExport] = useState<{ labels: string[]; resolve: (c: 'fit' | 'asis' | 'cancel') => void } | null>(null);
   const [uploadSuccess, setUploadSuccess] = useState<string | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [lastDestinationFolderPath, setLastDestinationFolderPath] = useState<string | null>(null);
@@ -192,7 +195,7 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
     images: UploadProgressItem[];
     folderPath: string | null;
     error?: string;
-    /** Fase actual (p. ej. "Reajustando TEXTO1…") y avisos (reajustes automáticos, conversión). */
+    /** Fase actual (p. ej. "Reajustando TEXTO1…") y avisos (ajuste previo a exportar, conversión). */
     phase?: string;
     notes?: string[];
   }
@@ -1485,6 +1488,24 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
         </div>
       )}
 
+      {/* Aviso: notas con el ajuste desactualizado antes de exportar */}
+      {staleExport && (
+        <div className="fixed inset-0 bg-black/40 backdrop-blur-sm z-[110] flex items-center justify-center p-6" data-testid="stale-export-dialog" role="dialog" aria-modal="true">
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md p-6 space-y-3">
+            <h3 className="text-base font-black text-gray-900">Hay notas con el ajuste desactualizado</h3>
+            <ul className="text-sm text-gray-800 list-disc pl-5 space-y-0.5" data-testid="stale-export-list">
+              {staleExport.labels.map(l => <li key={l}>{describeStaleNote(l)}</li>)}
+            </ul>
+            <p className="text-xs text-gray-600">Editaste el texto después de pulsar Ajustar. Puedes ajustarlas ahora (tipografía, sin IA) o exportar con el ajuste anterior como aproximación, igual que lo ves en el editor.</p>
+            <div className="flex flex-wrap justify-end gap-2 pt-1">
+              <button onClick={() => staleExport.resolve('cancel')} data-testid="stale-export-cancel" className="px-4 py-2 text-xs border border-gray-300 rounded-lg hover:bg-gray-50">Cancelar</button>
+              <button onClick={() => staleExport.resolve('asis')} data-testid="stale-export-asis" className="px-4 py-2 text-xs border border-indigo-300 text-indigo-700 rounded-lg hover:bg-indigo-50">Exportar así</button>
+              <button onClick={() => staleExport.resolve('fit')} data-testid="stale-export-fit" className="px-4 py-2 text-xs bg-indigo-600 text-white rounded-lg hover:bg-indigo-700">Ajustar ahora y exportar</button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Modal de selección de destino */}
       {showDestinationSelector && (
         <div className="fixed inset-0 bg-black/40 backdrop-blur-sm z-[100] flex items-center justify-center p-6">
@@ -1498,6 +1519,16 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
                 setShowDestinationSelector(false);
                 setFolio(folioForm);
                 idmlEngine.setFolio(folioFormToValues(folioForm));
+
+                // Notas con "Ajustar" desactualizado (texto editado después): se avisa; el redactor decide
+                let doRefit = false;
+                const staleLabels = staleNoteLabels(idmlEngine.getCopyfits(), previewStories);
+                if (staleLabels.length > 0) {
+                  const choice = await new Promise<'fit' | 'asis' | 'cancel'>(resolve => setStaleExport({ labels: staleLabels, resolve }));
+                  setStaleExport(null);
+                  if (choice === 'cancel') return;
+                  doRefit = choice === 'fit';
+                }
                 setIsUploading(true);
                 setUploadSuccess(null);
 
@@ -1527,12 +1558,17 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
                     folderPath: folderPath || null
                   });
 
-                  // Los ajustes de "Ajustar" cuyo texto cambió desde que se calcularon se reajustan solos (escalón A, sin IA)
-                  const refit = await refitStaleFits(idmlEngine, storiesToUse, imageUpdates,
-                    msg => setUploadProgress(prev => ({ ...prev, phase: msg })));
-                  setUploadProgress(prev => ({ ...prev, phase: undefined }));
-                  const refitNote = describeRefit(refit);
-                  if (refitNote) addNote(refitNote);
+                  // "Ajustar ahora y exportar": escalón A (sin IA) para las notas con ajuste desactualizado.
+                  // "Exportar así": se exporta con el ajuste anterior aproximado, igual que se ve en el editor.
+                  if (doRefit) {
+                    const refit = await refitStaleFits(idmlEngine, storiesToUse, imageUpdates,
+                      msg => setUploadProgress(prev => ({ ...prev, phase: msg })));
+                    setUploadProgress(prev => ({ ...prev, phase: undefined }));
+                    const refitNote = describeRefit(refit);
+                    if (refitNote) addNote(refitNote);
+                  } else if (staleLabels.length > 0) {
+                    addNote(`Exportadas con el ajuste anterior como aproximación: ${staleLabels.join(', ')}.`);
+                  }
 
                   // Sincronizar imágenes del sidebar al motor IDML
                   if (uploadedImages.length > 0) {

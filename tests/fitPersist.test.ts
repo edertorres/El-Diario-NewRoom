@@ -5,7 +5,7 @@ import { FIT_REV, fitMatches, fitStamp, normalizeStoryText, staleFitLabels, text
 import { loadFits, saveFits, templateId, MAX_TEMPLATES } from '../utils/fitStore.ts';
 import { DraftStore, upsertBatchBlock } from '../utils/pageEditor.ts';
 import { parseBatchText, duplicateBatchLabels } from '../utils/tagUtils.ts';
-import { describeRefit } from '../utils/refitSummary.ts';
+import { describeRefit, staleNoteLabels, describeStaleNote } from '../utils/refitSummary.ts';
 import { setAvoidRunts } from '../utils/typography.ts';
 
 const mem = () => { const m = new Map<string, string>(); return { getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => void m.set(k, v), removeItem: (k: string) => void m.delete(k), m }; };
@@ -101,9 +101,18 @@ const mem = () => { const m = new Map<string, string>(); return { getItem: (k: s
 // ---------- resumen ----------
 {
   assert.equal(describeRefit({ outcomes: [] }), null);
-  assert.match(describeRefit({ outcomes: [], error: 'sin red' })!, /sin ese ajuste/);
+  assert.match(describeRefit({ outcomes: [], error: 'sin red' })!, /ajuste anterior/);
   const t = describeRefit({ outcomes: [{ label: 'TEXTO1', status: 'fitted', message: 'ok' }, { label: 'TEXTO2', status: 'cut', message: 'sobran 2 líneas' }] })!;
   assert.match(t, /TEXTO1, TEXTO2/);
   assert.match(t, /TEXTO2: sobra texto/);
+}
+
+// ---------- aviso previo a exportar ----------
+{
+  const fit = { hash: textHash('viejo'), tracking: { 0: -10 }, ...fitStamp() } as any;
+  const stories = [{ scriptLabel: 'TEXTO1', content: 'nuevo texto distinto' }, { scriptLabel: 'TEXTO2', content: 'viejo' }, { scriptLabel: 'TEXTO3', content: '' }, { name: 'x' }];
+  assert.deepEqual(staleNoteLabels({ TEXTO1: fit, TEXTO2: fit, TEXTO3: fit }, stories as any), ['TEXTO1'], 'solo las desactualizadas; las vigentes y vacías no avisan');
+  assert.deepEqual(staleNoteLabels({}, stories as any), []);
+  assert.equal(describeStaleNote('TEXTO1'), 'TEXTO1 tiene un ajuste desactualizado');
 }
 console.log('fitPersist OK');

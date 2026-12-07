@@ -16,10 +16,10 @@ export interface RefitEngine {
 }
 
 /**
- * Antes de exportar: las notas con "Ajustar" cuyo ajuste ya no casa con su texto final (se editó o cambió "evitar viudas") se
+ * "Ajustar ahora y exportar": las notas con "Ajustar" cuyo ajuste ya no casa con su texto final (se editó o cambió "evitar viudas") se
  * reajustan con el escalón A (tipografía, sin IA). Hace un análisis nuevo del IDML con los textos finales para obtener el
  * `job_id` que necesita `/copyfit`. Guarda los ajustes nuevos en el motor (que los persiste). Nunca lanza: si el backend falla
- * devuelve `error` y la exportación sigue (el ajuste obsoleto simplemente no se aplica).
+ * devuelve `error` y la exportación sigue (el ajuste anterior se exporta como aproximación).
  */
 export const refitStaleFits = async (
     engine: RefitEngine,
