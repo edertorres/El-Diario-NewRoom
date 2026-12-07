@@ -1,9 +1,10 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { X, Eye, Loader2, Download, AlertCircle, CheckCircle2, Maximize2, Image as ImageIcon, AlertTriangle, EyeOff, ArrowDownToLine, PenLine } from 'lucide-react';
+import { X, Eye, Loader2, Download, AlertCircle, CheckCircle2, Maximize2, Minimize2, Image as ImageIcon, AlertTriangle, EyeOff, ArrowDownToLine, PenLine } from 'lucide-react';
 import { IDMLStory, IDMLSpread, UploadedImage, AnalysisResult } from '../types';
 import { idmlEngine } from '../services/idmlEngine';
 import { analyzeIdml, previewTexts, requestPdf, fetchAsset } from '../services/previewApi';
 import type { RenderOptions } from '../services/previewApi';
+import { useFullscreen } from './useFullscreen';
 import { PageCanvas } from './PageCanvas';
 import { PageEditor } from './PageEditor';
 import type { PageEditorHandle } from './PageEditor';
@@ -52,7 +53,9 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({ isOpen, onClose, sto
     const [isLoading, setIsLoading] = useState(false);
     const [isDownloading, setIsDownloading] = useState(false);
     const [error, setError] = useState<string | null>(null);
-    const [isFullScreen, setIsFullScreen] = useState(false);
+    const rootRef = useRef<HTMLDivElement>(null);
+    const fs = useFullscreen(rootRef);
+    const isFullScreen = fs.active;
     const [focus, setFocus] = useState<{ label: string; nonce: number } | null>(null);
     const requestId = useRef(0);
     const [mode, setMode] = useState<'view' | 'write'>(initialMode);
@@ -82,7 +85,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({ isOpen, onClose, sto
 
     /** Entrega al padre lo que el editor aún tenga sin propagar (antes de cerrar, exportar o cambiar de modo). */
     const flushEditor = () => editorRef.current?.flush();
-    const handleClose = () => { flushEditor(); onClose(); };
+    const handleClose = () => { flushEditor(); fs.exit(); onClose(); };
 
     // Sincronizar includeImages cuando cambian las imágenes cargadas
     useEffect(() => {
@@ -212,17 +215,19 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({ isOpen, onClose, sto
 
     if (!isOpen) return null;
 
+    // En pantalla completa del editor, la cabecera y el pie de la ventana ceden su sitio a la barra fina del editor
+    const hideChrome = isFullScreen && mode === 'write' && !!analysis && !error && !!onStoryTextsChange;
     const overflowFrames = analysis?.frames.filter(f => f.status === 'overflow') ?? [];
     const underfillFrames = analysis?.frames.filter(f => f.status === 'underfill') ?? [];
     const jumpTo = (label: string) => setFocus({ label, nonce: Date.now() });
     const pageLabel = (p: number | null) => (p == null ? 'fuera de página' : `pág ${p + 1}`);
 
     return (
-        <div className="fixed inset-0 z-[110] flex items-center justify-center bg-black/70 p-4 animate-in fade-in duration-200">
-            <div className={`bg-white rounded-2xl shadow-2xl flex flex-col overflow-hidden border border-gray-200 transition-all duration-300 ${isFullScreen ? 'w-full h-full' : 'w-[90vw] h-[90vh]'}`}>
+        <div ref={rootRef} data-fullscreen={isFullScreen ? 'on' : 'off'} className={`fixed inset-0 z-[110] flex items-center justify-center bg-black/70 animate-in fade-in duration-200 ${isFullScreen ? 'p-0' : 'p-4'}`}>
+            <div className={`bg-white shadow-2xl flex flex-col overflow-hidden border border-gray-200 transition-all duration-300 ${isFullScreen ? 'w-full h-full rounded-none' : 'w-[90vw] h-[90vh] rounded-2xl'}`}>
 
-                {/* Header */}
-                <div className="px-6 py-4 border-b bg-gray-50 flex items-center justify-between shrink-0">
+                {/* Header (en pantalla completa del editor lo reemplaza la barra fina del propio editor) */}
+                {!hideChrome && <div className="px-6 py-4 border-b bg-gray-50 flex items-center justify-between shrink-0">
                     <div className="flex items-center gap-4">
                         <div className="bg-indigo-600 p-2 rounded-lg text-white">
                             <Eye size={20} />
@@ -271,11 +276,13 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({ isOpen, onClose, sto
                         <div className="h-6 w-px bg-gray-200 mx-1"></div>
 
                         <button
-                            onClick={() => setIsFullScreen(!isFullScreen)}
+                            onClick={fs.toggle}
+                            aria-pressed={isFullScreen}
                             className="p-2 hover:bg-gray-200 rounded-lg text-gray-600 transition-colors"
-                            title="Alternar pantalla completa"
+                            title={isFullScreen ? 'Salir de pantalla completa' : 'Pantalla completa'}
+                            aria-label={isFullScreen ? 'Salir de pantalla completa' : 'Pantalla completa'}
                         >
-                            <Maximize2 size={20} />
+                            {isFullScreen ? <Minimize2 size={20} /> : <Maximize2 size={20} />}
                         </button>
 
                         <button
@@ -285,7 +292,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({ isOpen, onClose, sto
                             <X size={24} />
                         </button>
                     </div>
-                </div>
+                </div>}
 
                 {/* Content */}
                 <div className="flex-1 bg-gray-100 relative overflow-hidden flex flex-col">
@@ -337,6 +344,8 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({ isOpen, onClose, sto
                             onRemoveImage={onRemoveImage}
                             aiConfig={aiConfig}
                             onAnalysis={(result, texts, imagesSig) => { setAnalysis(result); setRenderedTexts(texts); setRenderedImagesSig(imagesSig); }}
+                            fullscreen={isFullScreen}
+                            onToggleFullscreen={fs.toggle}
                             className="flex-1"
                         />
                     )}
@@ -402,7 +411,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({ isOpen, onClose, sto
                 )}
 
                 {/* Footer */}
-                <div className="px-6 py-4 border-t bg-gray-50 shrink-0 flex justify-between items-center">
+                {!hideChrome && <div className="px-6 py-4 border-t bg-gray-50 shrink-0 flex justify-between items-center">
                     <div className="flex items-center gap-3 text-xs text-gray-500 font-medium">
                         <div className="flex items-center gap-1.5"><div className="w-3 h-3 bg-red-500 rounded-sm"></div><span>Desborde</span></div>
                         <div className="flex items-center gap-1.5 ml-3"><div className="w-3 h-3 bg-amber-500 rounded-sm"></div><span>Falta texto</span></div>
@@ -438,7 +447,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({ isOpen, onClose, sto
                             Cerrar
                         </button>
                     </div>
-                </div>
+                </div>}
             </div>
         </div>
     );

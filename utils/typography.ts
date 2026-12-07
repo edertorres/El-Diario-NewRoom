@@ -23,3 +23,20 @@ export const getShowOverlays = (): boolean => {
 export const setShowOverlays = (on: boolean): void => {
     try { globalThis.localStorage?.setItem(KEY_OVERLAYS, on ? '1' : '0'); } catch { /* sin almacenamiento */ }
 };
+
+/** Proporción del ancho que ocupa el texto en la galera ("Escribir en la página", notas de cuerpo); se recuerda la última. */
+const KEY_GALLEY_SPLIT = 'idml_editor_galley_split';
+export const DEFAULT_GALLEY_SPLIT = 0.4;
+
+export const parseGalleySplit = (raw: string | null | undefined): number => {
+    const n = raw == null || raw === '' ? NaN : Number(raw);
+    return Number.isFinite(n) && n > 0 && n < 1 ? n : DEFAULT_GALLEY_SPLIT;
+};
+
+export const getGalleySplit = (): number => {
+    try { return parseGalleySplit(globalThis.localStorage?.getItem(KEY_GALLEY_SPLIT)); } catch { return DEFAULT_GALLEY_SPLIT; }
+};
+
+export const setGalleySplit = (ratio: number): void => {
+    try { globalThis.localStorage?.setItem(KEY_GALLEY_SPLIT, String(Math.round(ratio * 1000) / 1000)); } catch { /* sin almacenamiento */ }
+};

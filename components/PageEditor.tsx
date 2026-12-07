@@ -1,6 +1,6 @@
 import React, { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { IntertitleRule } from '../utils/textMarkup';
-import { ChevronLeft, ChevronRight, ZoomIn, ZoomOut, Eye, EyeOff, RefreshCw, Loader2, AlertCircle, CornerDownRight, ImagePlus, Replace, X, Maximize2, Camera, Crosshair, AlignJustify } from 'lucide-react';
+import { ChevronLeft, ChevronRight, ZoomIn, ZoomOut, Eye, EyeOff, RefreshCw, Loader2, AlertCircle, CornerDownRight, ImagePlus, Replace, X, Maximize2, Minimize2, Camera, Crosshair, AlignJustify, Columns2 } from 'lucide-react';
 import { AnalysisResult, FrameAnalysis, IDMLStory, UploadedImage } from '../types';
 import { assetUrl, previewTexts, analyzeIdml, copyfitStories } from '../services/previewApi';
 import { describeFit, hasFitParagraphs, isBodyStory, shouldShowFit, textHash, type StoryFit } from '../utils/copyfit';
@@ -9,14 +9,17 @@ import { normalizeTag } from '../utils/tagUtils';
 import { folioLabelSet } from '../utils/folio';
 import { handleLineBreakKey } from '../utils/domText';
 import type { AiConfig } from '../services/gemini';
-import { FramePanel, PanelCaption } from './FramePanel';
+import { GalleyEditor, type GalleyOption } from './GalleyEditor';
+import { AnchoredBar, PhotoBar, TextBar } from './FloatingBars';
+import { PPI_STYLE, type FitState } from './FrameControls';
 import { OversetTextarea } from './OversetTextarea';
 import { oversetView, oversetTitle } from '../utils/overset';
-import { getShowOverlays, setShowOverlays } from '../utils/typography';
+import { getShowOverlays, setShowOverlays, getGalleySplit, setGalleySplit } from '../utils/typography';
+import { frameMode, clampSplit, zoomForFrame, scrollToCenter, fontPxForScale, GALLEY_STEP, MAX_FRAME_ZOOM } from '../utils/editorLayout';
 import {
     REFRESH_DEBOUNCE_MS, RefreshCoordinator, classifyCount, isLeyendaLabel, isEditableFrame, isEditableLabel, sanitizePlainText, textsDiffer, textsForFrames,
     CountState, PpiLevel, effectivePpi, classifyPpi, withRenderOverset, imageForLabel, imagesSignature, isImageRendered, isEstimated, toDisplayText, fromDisplayText,
-    PanelItemKind, PanelItem, buildReadingOrder, indexOfItem, stepItem, pairPhotoCaptions,
+    PanelItemKind, buildReadingOrder, indexOfItem, stepItem, pairPhotoCaptions,
     PageBox, LastPick, boxKey, boxesAt, photoBoxAt, cycleSelect, describeItem, CYCLE_TOLERANCE_PX,
     DraftStore, Debouncer, DebouncedSync, PageImgRec, mergePageImages, pickScale, pageNeedsRender, gapLabel, mergeGaps,
 } from '../utils/pageEditor';
@@ -63,6 +66,9 @@ interface PageEditorProps {
     /** Tono y reglas de IA del proyecto (los mismos de StoryMapper) para "Reescribir con IA". */
     aiConfig?: AiConfig;
     fillThreshold?: number;
+    /** Pantalla completa del editor (la gestiona el contenedor con la Fullscreen API): la barra de herramientas se compacta. */
+    fullscreen?: boolean;
+    onToggleFullscreen?: () => void;
     className?: string;
 }
 
@@ -74,12 +80,6 @@ const STATE_STYLE: Record<CountState, { border: string; pill: string }> = {
     fit: { border: 'border-green-600', pill: 'bg-green-600 text-white' },
     over: { border: 'border-red-600', pill: 'bg-red-600 text-white' },
     unknown: { border: 'border-gray-400', pill: 'bg-gray-500 text-white' },
-};
-
-const PPI_STYLE: Record<PpiLevel, string> = {
-    good: 'bg-green-600 text-white',
-    warn: 'bg-amber-500 text-gray-900',
-    low: 'bg-red-600 text-white',
 };
 
 const fmt = (n: number) => n.toLocaleString('es-CO');
@@ -112,7 +112,8 @@ const useDraft = (store: DraftStore, label: string): string => {
 /** Manejadores estables (con identidad fija) que comparten los marcos memoizados. */
 interface BoxHandlers {
     onChange: (label: string, raw: string) => void;
-    openPanel: (kind: PanelItemKind, label: string) => void;
+    /** Ctrl+Intro / doble clic: abre la galera de la nota (cuerpo) o lleva el foco a la barra flotante (marco corto, foto). */
+    openGalley: (kind: PanelItemKind, label: string) => void;
     selectItem: (kind: PanelItemKind, label: string, focus?: boolean, scroll?: boolean) => void;
     shouldCycleFromEditor: (e: React.MouseEvent) => boolean;
     pickAt: (e: React.MouseEvent) => void;
@@ -180,32 +181,23 @@ const PhotoTop = memo<{
             <button type="button" data-focus-key={`photo:${normalizeTag(r.label)}`}
                 onClick={() => h.selectItem('photo', r.label)}
                 onKeyDown={e => {
-                    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); h.selectItem('photo', r.label); h.openPanel('photo', r.label); }
+                    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); h.selectItem('photo', r.label); h.openGalley('photo', r.label); }
                 }}
                 aria-label={photo ? `Foto de ${r.label}: ${photo.file.name}` : `Marco de foto ${r.label}`}
                 title={`${r.label}${photo ? ` · ${photo.file.name}` : ''} · selecciona el marco de foto`}
                 className={`pointer-events-auto flex items-center gap-1 px-1.5 py-1 rounded bg-white/90 text-[10px] leading-none font-bold text-indigo-700 shadow hover:bg-white focus-visible:ring-2 focus-visible:ring-indigo-600 ${isSel ? 'ring-2 ring-indigo-600' : ''}`}>
                 <ImagePlus size={11} /> {r.label}
             </button>
-            <button type="button" onClick={() => h.pickPhoto(r.label)}
-                aria-label={photo ? `Cambiar foto de ${r.label}` : `Elegir foto para ${r.label}`}
-                title={photo ? 'Cambiar la foto' : 'Elegir una foto (o suéltala en cualquier punto de este marco)'}
-                className="pointer-events-auto flex items-center gap-1 px-1.5 py-1 rounded bg-indigo-600 text-[10px] leading-none font-bold text-white shadow hover:bg-indigo-700">
-                {photo ? <Replace size={11} /> : <Camera size={11} />} {photo ? 'Cambiar' : 'Elegir foto'}
-            </button>
-            {photo && (
-                <button type="button" onClick={() => h.removePhoto(r.label)}
-                    aria-label={`Quitar la foto de ${r.label}`}
-                    className="pointer-events-auto flex items-center gap-1 px-1.5 py-1 rounded bg-white/90 text-[10px] leading-none font-bold text-red-600 shadow hover:bg-white">
-                    <X size={11} /> Quitar
+            {/* Con el marco seleccionado, Elegir/Cambiar/Quitar están en su barra flotante */}
+            {!isSel && (
+                <button type="button" onClick={() => h.pickPhoto(r.label)}
+                    aria-label={photo ? `Cambiar foto de ${r.label}` : `Elegir foto para ${r.label}`}
+                    title={photo ? 'Cambiar la foto' : 'Elegir una foto (o suéltala en cualquier punto de este marco)'}
+                    className="pointer-events-auto flex items-center gap-1 px-1.5 py-1 rounded bg-indigo-600 text-[10px] leading-none font-bold text-white shadow hover:bg-indigo-700">
+                    {photo ? <Replace size={11} /> : <Camera size={11} />} {photo ? 'Cambiar' : 'Elegir foto'}
                 </button>
             )}
         </div>
-        <button type="button" onClick={() => { h.selectItem('photo', r.label); h.openPanel('photo', r.label); }}
-            aria-label={`Abrir panel de ${r.label}`} title="Abrir en el panel lateral (doble clic)"
-            className="pointer-events-auto absolute right-1 top-1 p-1 rounded bg-white/90 text-indigo-700 shadow hover:bg-white">
-            <Maximize2 size={12} />
-        </button>
     </div>
 ));
 
@@ -227,8 +219,9 @@ const ContinuationBox = memo<{ r: RectView; pageW: number; pageH: number; target
 
 const TextBox = memo<{
     r: RectView; store: DraftStore; pageW: number; pageH: number; renderedText?: string; fillThreshold: number; fontPx: number;
-    hover: boolean; isSel: boolean; active: boolean; h: BoxHandlers; placeholder?: string; forcedBreak: boolean;
-}>(({ r, store, pageW, pageH, renderedText, fillThreshold, fontPx, hover, isSel, active, h, placeholder, forcedBreak }) => {
+    /** `inGalley`: la nota se escribe en la galera; en la página queda resaltada y se ve la página real (no hay textarea encima). */
+    hover: boolean; isSel: boolean; inGalley: boolean; h: BoxHandlers; placeholder?: string; forcedBreak: boolean;
+}>(({ r, store, pageW, pageH, renderedText, fillThreshold, fontPx, hover, isSel, inGalley, h, placeholder, forcedBreak }) => {
     const f = r.frame;
     const key = `text:${normalizeTag(f.label)}`;
     const text = useDraft(store, f.label);
@@ -247,9 +240,9 @@ const TextBox = memo<{
             style={cardStyleFor(r.bounds, pageW, pageH)}
             className={`absolute pointer-events-none border ${isSel ? 'z-20 border-2 border-solid shadow-lg' : 'z-10 border-dashed'} ${style2.border}
                 ${hover && !isSel ? 'bg-indigo-500/10 outline outline-2 outline-indigo-400' : ''}
-                ${active ? 'ring-4 ring-indigo-500 ring-offset-1' : ''}`}
+                ${inGalley ? 'ring-4 ring-indigo-500 ring-offset-1 border-2 border-solid' : ''}`}
         >
-            {isSel ? (
+            {isSel && !inGalley ? (
                 <OversetTextarea
                     text={text}
                     highlightFrom={ov?.from}
@@ -261,13 +254,13 @@ const TextBox = memo<{
                     spellCheck
                     lang="es"
                     aria-label={`Texto de ${f.label}`}
-                    title={`${f.label} · Esc deselecciona · Mayús+Intro: salto de línea dentro del párrafo (↵) · Ctrl+clic (o repetir el clic) elige el marco de debajo · doble clic o Ctrl+Intro abre el panel`}
+                    title={`${f.label} · Esc deselecciona · Mayús+Intro: salto de línea dentro del párrafo (↵) · Ctrl+clic (o repetir el clic) elige el marco de debajo · doble clic o Ctrl+Intro: galera (notas) o barra de herramientas (marcos cortos) · F6: barra de herramientas`}
                     data-edit-key={key}
-                    onDoubleClick={() => h.openPanel('text', f.label)}
+                    onDoubleClick={() => h.openGalley('text', f.label)}
                     onMouseDown={e => { if (h.shouldCycleFromEditor(e)) { e.preventDefault(); h.skipNextClick(); h.pickAt(e); } }}
                     onKeyDown={e => {
                         if (handleLineBreakKey(e, forcedBreak)) return;
-                        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); h.openPanel('text', f.label); }
+                        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); h.openGalley('text', f.label); }
                         else if (e.key === 'Escape') {
                             e.preventDefault();
                             h.deselect();
@@ -277,7 +270,7 @@ const TextBox = memo<{
                     className="pointer-events-auto h-full resize-none outline-none overflow-auto text-gray-900 caret-gray-900 placeholder:text-gray-400 placeholder:italic"
                     style={{ fontSize: `${fontPx}px` }}
                 />
-            ) : dirty && text ? (
+            ) : dirty && text && !inGalley ? (
                 <div className="w-full h-full p-1 leading-snug font-sans overflow-hidden whitespace-pre-wrap bg-amber-50/80 text-gray-900" style={{ fontSize: `${fontPx}px` }}>{toDisplayText(text)}</div>
             ) : !text && placeholder ? (
                 // Guía de la plantilla: gris claro e itálica; no es contenido (no está en la imagen ni se envía ni se cuenta)
@@ -290,13 +283,13 @@ const TextBox = memo<{
                 onFocus={() => h.setHover(key)}
                 onBlur={() => h.clearHover(key)}
                 onKeyDown={e => {
-                    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); h.selectItem('text', f.label); h.openPanel('text', f.label); }
+                    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); h.selectItem('text', f.label); h.openGalley('text', f.label); }
                     else if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); h.selectItem('text', f.label); }
                 }}
                 title={st.estimated ? capTitle : undefined}
                 className={`pointer-events-none absolute right-0 top-full mt-0.5 px-1.5 py-0.5 rounded text-[10px] leading-none font-bold whitespace-nowrap shadow outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 ${style2.pill} ${st.estimated ? 'opacity-70 italic' : ''}`}
             >
-                <span className="sr-only">Marco de texto. Intro para editar, Ctrl+Intro para abrir el panel. </span>
+                <span className="sr-only">Marco de texto. Intro para editar, Ctrl+Intro para abrir la galera o la barra de herramientas. </span>
                 <span title={capTitle}>
                     {st.estimated && '≈ '}{f.label} · {fmt(st.chars)}{st.capacityChars != null ? `/${fmt(st.capacityChars)}` : ''} car
                     {st.capacityWords != null ? ` · ${fmt(st.words)}/${fmt(st.capacityWords)} pal` : ` · ${fmt(st.words)} pal`}
@@ -336,12 +329,13 @@ const OversetMark = memo<{ r: RectView; store: DraftStore; pageW: number; pageH:
     },
 );
 
+/** Marco de cuerpo seleccionado fuera de la galera (se cerró): botón para volver a abrirla. */
 const TextTop = memo<{ r: RectView; pageW: number; pageH: number; h: BoxHandlers }>(({ r, pageW, pageH, h }) => (
     <div style={cardStyleFor(r.bounds, pageW, pageH)} className="absolute z-40 pointer-events-none">
-        <button type="button" onClick={() => h.openPanel('text', r.frame.label)} onMouseDown={e => e.preventDefault()}
-            aria-label={`Abrir panel de ${r.frame.label}`} title="Abrir en el panel lateral"
-            className="pointer-events-auto absolute right-1 top-1 p-1 rounded bg-white/90 text-indigo-700 shadow hover:bg-white">
-            <Maximize2 size={12} />
+        <button type="button" data-testid="open-galley" onClick={() => h.openGalley('text', r.frame.label)} onMouseDown={e => e.preventDefault()}
+            aria-label={`Abrir la galera de ${r.frame.label}`} title="Abrir la galera (pantalla dividida)"
+            className="pointer-events-auto absolute right-1 top-1 flex items-center gap-1 px-1.5 py-1 rounded bg-white/90 text-[10px] leading-none font-bold text-indigo-700 shadow hover:bg-white">
+            <Columns2 size={12} /> Galera
         </button>
     </div>
 ));
@@ -444,13 +438,11 @@ const RefreshControls: React.FC<{
 };
 
 // --------------------------------------------------------------------------- //
-// Panel lateral (lee el borrador por sí mismo)
+// Galera y barras flotantes (leen el borrador por sí mismas)
 // --------------------------------------------------------------------------- //
 
 const statusFor = (text: string, f: FrameAnalysis, renderedTexts: Record<string, string>, fillThreshold: number) =>
     withRenderOverset(classifyCount(text, f.capacityChars, f.capacityWords, fillThreshold, isEstimated(text, renderedTextOf(renderedTexts, f.label)), isLeyendaLabel(f.label)), f);
-
-type CommonPanelProps = Omit<React.ComponentProps<typeof FramePanel>, 'text' | 'overset' | 'onTextChange' | 'status' | 'photo' | 'ppi' | 'pxSize' | 'onPickPhoto' | 'onDropFile' | 'onRemovePhoto' | 'captions'>;
 
 interface FitControl {
     ui: FitUi | undefined;
@@ -460,38 +452,35 @@ interface FitControl {
     onUndo: (label: string) => void;
 }
 
-const TextPanelHost: React.FC<{
-    common: CommonPanelProps; frame: FrameAnalysis; store: DraftStore; renderedTexts: Record<string, string>;
-    onChange: (label: string, raw: string) => void; placeholder?: string; forcedBreak?: boolean; intertitleRule?: IntertitleRule | null;
-    fitCtl?: FitControl;
-}> = ({ common, frame, store, renderedTexts, onChange, placeholder, forcedBreak, intertitleRule, fitCtl }) => {
+interface FrameTextProps {
+    frame: FrameAnalysis; store: DraftStore; renderedTexts: Record<string, string>; fillThreshold: number; aiConfig?: AiConfig;
+    onChange: (label: string, raw: string) => void; intertitleRule?: IntertitleRule | null;
+}
+
+const GalleyHost: React.FC<FrameTextProps & {
+    options: GalleyOption[]; onSelectLabel: (label: string) => void; onClose: () => void; placeholder?: string; forcedBreak?: boolean;
+    fitCtl?: FitControl; style?: React.CSSProperties; className?: string;
+}> = ({ frame, store, renderedTexts, fillThreshold, aiConfig, onChange, intertitleRule, options, onSelectLabel, onClose, placeholder, forcedBreak, fitCtl, style, className }) => {
     const text = useDraft(store, frame.label);
     useSyncExternalStore(store.subscribeAll, () => store.version); // el ajuste se descarta al editar
     const hasFit = !!store.getFit(normalizeTag(frame.label));
-    const fit = fitCtl && fitCtl.bodyOk && !isLeyendaLabel(frame.label)
+    const fit: FitState | undefined = fitCtl && fitCtl.bodyOk && !isLeyendaLabel(frame.label)
         ? { busy: !!fitCtl.ui?.busy, hasFit, message: fitCtl.ui?.message, ok: fitCtl.ui?.ok, canRun: hasFitParagraphs(text),
             onFit: () => fitCtl.onFit(frame.label), onUndo: () => fitCtl.onUndo(frame.label) }
         : undefined;
-    return <FramePanel {...common} text={text} onTextChange={t => onChange(frame.label, t)} placeholder={placeholder} forcedBreak={forcedBreak} intertitleRule={intertitleRule} gaps={frame.gaps} fit={fit} status={statusFor(text, frame, renderedTexts, common.fillThreshold)}
-        overset={oversetView(frame, text, renderedTextOf(renderedTexts, frame.label), isLeyendaLabel(frame.label))} />;
+    return <GalleyEditor label={frame.label} options={options} onSelectLabel={onSelectLabel} onClose={onClose}
+        text={text} onTextChange={t => onChange(frame.label, t)} placeholder={placeholder} forcedBreak={forcedBreak}
+        status={statusFor(text, frame, renderedTexts, fillThreshold)} overset={oversetView(frame, text, renderedTextOf(renderedTexts, frame.label), isLeyendaLabel(frame.label))}
+        fillThreshold={fillThreshold} aiConfig={aiConfig} intertitleRule={intertitleRule} gaps={frame.gaps} fit={fit} style={style} className={className} />;
 };
 
-const PhotoPanelHost: React.FC<{
-    common: CommonPanelProps; store: DraftStore; renderedTexts: Record<string, string>;
-    photo?: UploadedImage; ppi: number | null; pxSize?: { w: number; h: number } | null;
-    captionFrames: Array<{ role: 'leyenda' | 'credito'; label: string; frame: FrameAnalysis }>;
-    onChange: (label: string, raw: string) => void;
-    placeholders?: Record<string, string>; forcedBreakLabels?: Set<string>;
-    onPickPhoto: () => void; onDropFile: (files: FileList | File[] | null | undefined) => void; onRemovePhoto: () => void;
-}> = ({ common, store, renderedTexts, photo, ppi, pxSize, captionFrames, onChange, placeholders, forcedBreakLabels, onPickPhoto, onDropFile, onRemovePhoto }) => {
-    useSyncExternalStore(store.subscribeAll, () => store.version); // las leyendas se escriben aquí
-    const captions: PanelCaption[] = captionFrames.map(c => {
-        const text = store.get(normalizeTag(c.frame.label));
-        const key = normalizeTag(c.frame.label);
-        return { role: c.role, label: c.label, text, placeholder: placeholders?.[key], forcedBreak: forcedBreakLabels?.has(key), status: statusFor(text, c.frame, renderedTexts, common.fillThreshold), overset: oversetView(c.frame, text, renderedTextOf(renderedTexts, c.frame.label), isLeyendaLabel(c.frame.label)), onChange: (t: string) => onChange(c.frame.label, t) };
-    });
-    return <FramePanel {...common} text="" onTextChange={() => {}} status={classifyCount('', null, null)} photo={photo} ppi={ppi} pxSize={pxSize}
-        onPickPhoto={onPickPhoto} onDropFile={onDropFile} onRemovePhoto={onRemovePhoto} captions={captions} />;
+const TextBarHost: React.FC<FrameTextProps & { place: React.ComponentProps<typeof TextBar>['place'] }> = ({ frame, store, renderedTexts, fillThreshold, aiConfig, onChange, intertitleRule, place }) => {
+    const text = useDraft(store, frame.label);
+    const key = `text:${normalizeTag(frame.label)}`;
+    return <TextBar label={frame.label} text={text} status={statusFor(text, frame, renderedTexts, fillThreshold)}
+        overset={oversetView(frame, text, renderedTextOf(renderedTexts, frame.label), isLeyendaLabel(frame.label))}
+        fillThreshold={fillThreshold} aiConfig={aiConfig} intertitleRule={intertitleRule ?? null} place={place}
+        onChange={t => onChange(frame.label, t)} getTextarea={() => document.querySelector<HTMLTextAreaElement>(`textarea[data-edit-key="${key}"]`)} />;
 };
 
 // --------------------------------------------------------------------------- //
@@ -500,7 +489,7 @@ const PhotoPanelHost: React.FC<{
 
 export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function PageEditor({
     analysis, stories, renderedTexts, onTextsChange, buildPayload, buildStories, initialFits, onFitsChange, onAnalysis, placeholders, forcedBreakLabels, focusRequest, images = [], renderedImagesSig = '',
-    onAssignImage, onRemoveImage, aiConfig, fillThreshold = 0.9, className = '',
+    onAssignImage, onRemoveImage, aiConfig, fillThreshold = 0.9, fullscreen = false, onToggleFullscreen, className = '',
 }, ref) {
     const [pageIdx, setPageIdx] = useState(0);
     const [zoom, setZoom] = useState(1);
@@ -510,6 +499,10 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
     const [error, setError] = useState<string | null>(null);
     const [canvasWidth, setCanvasWidth] = useState(0);
     const canvasRef = useRef<HTMLDivElement>(null);
+    /** Zona de la página (scroll) y su contenedor, donde se anclan las barras flotantes. */
+    const scrollerRef = useRef<HTMLDivElement>(null);
+    const areaRef = useRef<HTMLDivElement>(null);
+    const rowRef = useRef<HTMLDivElement>(null);
     const fileInputRef = useRef<HTMLInputElement>(null);
     const pickLabel = useRef<string | null>(null);
     // Selección tipo InDesign: en reposo los marcos son contornos; un clic selecciona y solo el seleccionado se edita
@@ -530,9 +523,10 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
     const [dims, setDims] = useState<Map<File, { w: number; h: number } | null>>(() => new Map());
     const coord = useRef(new RefreshCoordinator()).current;
 
-    // Panel lateral de edición del marco activo
-    const [panel, setPanel] = useState<{ kind: PanelItemKind; label: string } | null>(null);
-    const [panelWidth, setPanelWidth] = useState(410);
+    // Galera (pantalla dividida) de la nota de cuerpo en edición; null: cerrada
+    const [galleyLabel, setGalleyLabel] = useState<string | null>(null);
+    const [split, setSplit] = useState(getGalleySplit);
+    const [rowW, setRowW] = useState(0);
     const [narrow, setNarrow] = useState(() => typeof window !== 'undefined' && window.matchMedia ? !window.matchMedia('(min-width: 1024px)').matches : false);
     useEffect(() => {
         if (typeof window === 'undefined' || !window.matchMedia) return;
@@ -541,6 +535,16 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
         on();
         mq.addEventListener('change', on);
         return () => mq.removeEventListener('change', on);
+    }, []);
+    useEffect(() => {
+        const el = rowRef.current;
+        if (!el) return;
+        const update = () => setRowW(Math.round(el.getBoundingClientRect().width));
+        update();
+        if (typeof ResizeObserver === 'undefined') return;
+        const ro = new ResizeObserver(update);
+        ro.observe(el);
+        return () => ro.disconnect();
     }, []);
 
     // FOLIO/FECHA los rellena la función Folio (no el editor): no se editan ni se cuentan como vacíos
@@ -710,19 +714,6 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
         return () => ro.disconnect();
     }, [zoom, pageIdx, analysis.jobId]);
 
-    // Marco activo del panel: cambia de página si hace falta y se hace scroll hasta él
-    const panelKey = panel ? `${panel.kind}:${normalizeTag(panel.label)}` : null;
-    useEffect(() => {
-        if (!panel) return;
-        const item = order[indexOfItem(order, panel.kind, panel.label)];
-        const target = item?.page != null ? analysis.pages.findIndex(p => p.index === item.page) : -1;
-        if (target >= 0 && target !== pageIdx) { setPageIdx(target); return; }
-        const id = requestAnimationFrame(() => {
-            document.querySelector(`[data-box-key="${panelKey}"]`)?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
-        });
-        return () => cancelAnimationFrame(id);
-    }, [panelKey, pageIdx]); // eslint-disable-line react-hooks/exhaustive-deps
-
     // El aviso (p. ej. "suelta la imagen sobre una foto") se apaga solo
     useEffect(() => {
         if (!notice) return;
@@ -730,13 +721,12 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
         return () => clearTimeout(t);
     }, [notice]);
 
-    // Sincronía con el panel: el marco del panel pasa a ser el seleccionado (sin robarle el foco)
-    useEffect(() => { if (panel) setSelected({ kind: panel.kind, label: panel.label }); }, [panelKey]); // eslint-disable-line react-hooks/exhaustive-deps
-
     // Selección hecha desde la página (clic, teclado, "Ir a marco"): foco al textarea o al marco de foto y scroll
     const selectedKey = selected ? `${selected.kind}:${normalizeTag(selected.label)}` : null;
     useEffect(() => {
         if (!selectedKey || !focusOnSelect.current) return;
+        // Con la galera abierta en esta nota, el foco es del textarea de la galera (lo toma ella al abrirse)
+        if (galleyLabel && selectedKey === `text:${normalizeTag(galleyLabel)}`) { focusOnSelect.current = false; scrollOnSelect.current = false; return; }
         const el = document.querySelector<HTMLElement>(`[data-edit-key="${selectedKey}"]`) ?? document.querySelector<HTMLElement>(`[data-focus-key="${selectedKey}"]`);
         if (!el) return; // el marco aún no está en la página actual: se reintenta al cambiar de página
         focusOnSelect.current = false;
@@ -791,9 +781,9 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
 
     // Últimos valores para los manejadores estables de los marcos memoizados
     const latest = useRef({
-        page, boxes, selectedKey, panel, primaryPageOf, order, analysis, onAssignImage, onRemoveImage,
+        page, boxes, selectedKey, galleyLabel, bodyLabels, primaryPageOf, order, analysis, onAssignImage, onRemoveImage,
     });
-    latest.current = { page, boxes, selectedKey, panel, primaryPageOf, order, analysis, onAssignImage, onRemoveImage };
+    latest.current = { page, boxes, selectedKey, galleyLabel, bodyLabels, primaryPageOf, order, analysis, onAssignImage, onRemoveImage };
 
     const pointOf = useCallback((e: { clientX: number; clientY: number }) => {
         const rect = canvasRef.current?.getBoundingClientRect();
@@ -802,14 +792,30 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
         return { x: ((e.clientX - rect.left) / rect.width) * pg.width, y: ((e.clientY - rect.top) / rect.height) * pg.height };
     }, []);
 
-    const openPanel = useCallback((kind: PanelItemKind, label: string) => setPanel({ kind, label }), []);
-    /** Selecciona un marco. Con el panel abierto este sigue al marco (y se queda con el foco). */
+    /** Pasa el foco a la barra flotante del marco seleccionado (F6, Ctrl+Intro en marcos cortos y fotos). */
+    const focusBar = useCallback(() => {
+        areaRef.current?.querySelector<HTMLElement>('[data-floating-bar] button, [data-floating-bar] select')?.focus();
+    }, []);
+    /** Selecciona un marco. Una nota de cuerpo abre su galera (o cambia la de la galera abierta); un marco corto la cierra y se edita con zoom en la página. */
     const selectItem = useCallback((kind: PanelItemKind, label: string, focus = true, scroll = true) => {
+        const key = `${kind}:${normalizeTag(label)}`;
+        const same = latest.current.selectedKey === key;
         setSelected({ kind, label });
         scrollOnSelect.current = scroll;
-        if (latest.current.panel) setPanel({ kind, label });
-        else if (focus) focusOnSelect.current = true;
+        focusOnSelect.current = focus;
+        if (kind === 'text') {
+            if (frameMode(label, latest.current.bodyLabels) === 'body') {
+                // Volver a pulsar la nota que se acaba de cerrar no la reabre (se escribe en la página); otro marco sí
+                if (!same || latest.current.galleyLabel != null) setGalleyLabel(label);
+            } else setGalleyLabel(null);
+        }
     }, []);
+    const openGalley = useCallback((kind: PanelItemKind, label: string) => {
+        if (kind === 'text' && frameMode(label, latest.current.bodyLabels) === 'body') {
+            setSelected({ kind, label });
+            setGalleyLabel(label);
+        } else requestAnimationFrame(focusBar);
+    }, [focusBar]);
     const chooseBox = useCallback((b: PageBox) => {
         if (b.continuation) {
             const target = latest.current.primaryPageOf(b.label);
@@ -823,7 +829,7 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
         if (!pt) return;
         const cands = boxesAt(latest.current.boxes, pt.x, pt.y);
         const mod = !!(e.ctrlKey || e.metaKey || e.altKey);
-        // Segundo clic de un doble clic: no cicla (el doble clic abre el panel del marco ya seleccionado)
+        // Segundo clic de un doble clic: no cicla (el doble clic abre la galera del marco ya seleccionado)
         if ((e.detail ?? 1) > 1 && !mod) return;
         const sk = latest.current.selectedKey;
         const last = lastPick.current && lastPick.current.key === sk ? lastPick.current : null;
@@ -853,8 +859,8 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
         const cands = boxesAt(boxes, pt.x, pt.y);
         const target = cands.find(c => boxKey(c) === dblTarget.current) ?? cands[0];
         if (!target) return;
-        setSelected({ kind: target.kind, label: target.label });
-        openPanel(target.kind, target.label);
+        selectItem(target.kind, target.label);
+        openGalley(target.kind, target.label);
     };
     const onCaptureMove = (e: React.MouseEvent) => {
         const pt = pointOf(e);
@@ -939,7 +945,7 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
 
     const handlers = useMemo<BoxHandlers>(() => ({
         onChange: handleChange,
-        openPanel,
+        openGalley,
         selectItem,
         shouldCycleFromEditor,
         pickAt,
@@ -950,7 +956,7 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
         pickPhoto,
         removePhoto: label => latest.current.onRemoveImage?.(label),
         fitFrame: label => { fitFramesRef.current([label]); },
-    }), [handleChange, openPanel, selectItem, shouldCycleFromEditor, pickAt, pickPhoto]);
+    }), [handleChange, openGalley, selectItem, shouldCycleFromEditor, pickAt, pickPhoto]);
 
     // Soltar una imagen en cualquier punto: va al marco de FOTO de menor área bajo el cursor, aunque haya texto encima
     const hasFiles = (e: React.DragEvent) => Array.from(e.dataTransfer.types).includes('Files');
@@ -993,30 +999,104 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
         return i >= 0 ? i + 1 : null;
     };
 
-    const closePanel = () => {
-        const cur = panel;
-        setPanel(null);
+    // ---- Galera (notas de cuerpo) ----
+    const galleyFrame = useMemo(() => (galleyLabel ? editableFrames.find(f => normalizeTag(f.label) === normalizeTag(galleyLabel)) ?? null : null), [galleyLabel, editableFrames]);
+    const galleyOptions = useMemo<GalleyOption[]>(() => editableFrames.filter(f => frameMode(f.label, bodyLabels) === 'body').map(f => {
+        const pg = primaryPageOf(f.label);
+        const n = pg != null ? analysis.pages.findIndex(p => p.index === pg) + 1 : 0;
+        return { label: f.label, text: n > 0 ? `${f.label} · pág. ${n}` : f.label };
+    }), [editableFrames, bodyLabels, primaryPageOf, analysis.pages]);
+    const closeGalley = useCallback(() => {
+        const cur = latest.current.galleyLabel;
+        setGalleyLabel(null);
         if (!cur) return;
         sync.flush();
-        refreshIfDirty(); // al cerrar el panel con cambios pendientes se renderiza ya
-        // Devolver el foco al marco que se estaba editando
+        refreshIfDirty(); // al cerrar la galera con cambios pendientes se renderiza ya
+        // Foco al marco que se estaba editando (ya con su textarea en la página)
         requestAnimationFrame(() => {
-            const k = `${cur.kind}:${normalizeTag(cur.label)}`;
+            const k = `text:${normalizeTag(cur)}`;
             (document.querySelector<HTMLElement>(`[data-edit-key="${k}"]`) ?? document.querySelector<HTMLElement>(`[data-focus-key="${k}"]`))?.focus();
         });
-    };
-    const panelIdx = panel ? indexOfItem(order, panel.kind, panel.label) : -1;
-    const goPanel = (delta: number) => {
-        const n = stepItem(order, panelIdx, delta);
-        if (n) setPanel({ kind: n.kind, label: n.label });
-    };
-    const startResize = (e: React.PointerEvent) => {
+    }, [sync, refreshIfDirty]);
+    const selectLabel = useCallback((label: string) => goToRef.current(`text:${normalizeTag(label)}`), []);
+
+    const effSplit = clampSplit(split, rowW);
+    const startSplit = (e: React.PointerEvent) => {
         e.preventDefault();
-        const startX = e.clientX, startW = panelWidth;
-        const move = (ev: PointerEvent) => setPanelWidth(Math.min(640, Math.max(340, startW + (startX - ev.clientX))));
-        const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); };
+        const row = rowRef.current;
+        if (!row) return;
+        const rect = row.getBoundingClientRect();
+        let last = effSplit;
+        const move = (ev: PointerEvent) => { last = clampSplit((ev.clientX - rect.left) / rect.width, rect.width); setSplit(last); };
+        const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); setGalleySplit(last); };
         window.addEventListener('pointermove', move);
         window.addEventListener('pointerup', up);
+    };
+    const onSplitKey = (e: React.KeyboardEvent) => {
+        const d = e.key === 'ArrowLeft' ? -GALLEY_STEP : e.key === 'ArrowRight' ? GALLEY_STEP : 0;
+        if (!d) return;
+        e.preventDefault();
+        const n = clampSplit(effSplit + d, rowW);
+        setSplit(n);
+        setGalleySplit(n);
+    };
+
+    // ---- Zoom al marco (marcos cortos): al seleccionar se acerca y se centra; al deseleccionar vuelve al zoom anterior ----
+    const zoomRef = useRef(zoom);
+    zoomRef.current = zoom;
+    const zoomSaved = useRef<{ zoom: number; left: number; top: number } | null>(null);
+    const scrollReq = useRef<{ center: string } | { to: { left: number; top: number } } | null>(null);
+    const [scrollTick, setScrollTick] = useState(0);
+    const selectedShort = selected?.kind === 'text' && frameMode(selected.label, bodyLabels) === 'short';
+    const selectedTextRect = selected?.kind === 'text' ? onPage.find(r => r.primary && normalizeTag(r.frame.label) === normalizeTag(selected.label)) : undefined;
+    useEffect(() => {
+        const sc = scrollerRef.current;
+        if (!sc || !page) return;
+        if (selectedShort && selectedTextRect) {
+            const [x0, y0, x1, y1] = selectedTextRect.bounds;
+            if (!zoomSaved.current) zoomSaved.current = { zoom: zoomRef.current, left: sc.scrollLeft, top: sc.scrollTop };
+            const z = zoomForFrame({ frameW: x1 - x0, frameH: y1 - y0, pageW: page.width, innerW: sc.clientWidth - 48, viewportW: sc.clientWidth, viewportH: sc.clientHeight, currentZoom: zoomSaved.current.zoom });
+            setZoom(z);
+            scrollReq.current = { center: selectedKey! };
+            setScrollTick(t => t + 1);
+        } else if (!selectedShort && zoomSaved.current) {
+            const saved = zoomSaved.current;
+            zoomSaved.current = null;
+            setZoom(saved.zoom);
+            scrollReq.current = { to: { left: saved.left, top: saved.top } };
+            setScrollTick(t => t + 1);
+        }
+    }, [selectedKey, page?.index, !!selectedTextRect]); // eslint-disable-line react-hooks/exhaustive-deps
+    useLayoutEffect(() => {
+        const req = scrollReq.current, sc = scrollerRef.current;
+        if (!req || !sc) return;
+        scrollReq.current = null;
+        if ('to' in req) { sc.scrollTo({ left: req.to.left, top: req.to.top, behavior: 'smooth' }); return; }
+        const box = sc.querySelector<HTMLElement>(`[data-box-key="${req.center}"]`);
+        if (!box) return;
+        const sr = sc.getBoundingClientRect(), br = box.getBoundingClientRect();
+        const t = scrollToCenter({ x: br.left - sr.left + sc.scrollLeft, y: br.top - sr.top + sc.scrollTop, w: br.width, h: br.height }, sc.clientWidth, sc.clientHeight, sc.scrollWidth, sc.scrollHeight);
+        sc.scrollTo({ left: t.left, top: t.top, behavior: 'smooth' });
+    }, [scrollTick]);
+
+    /** Foco al marco seleccionado (textarea de la página o, en fotos, su etiqueta). */
+    const focusSelected = useCallback(() => {
+        const k = latest.current.selectedKey;
+        if (!k) return;
+        (document.querySelector<HTMLElement>(`[data-edit-key="${k}"]`) ?? document.querySelector<HTMLElement>(`[data-focus-key="${k}"]`))?.focus();
+    }, []);
+
+    // Teclado: F6 (barra flotante), Alt+↓/↑ (marco siguiente/anterior), Esc sin nada seleccionado sale de pantalla completa
+    const onRootKeyDown = (e: React.KeyboardEvent) => {
+        if (e.defaultPrevented) return;
+        if (e.key === 'F6') { e.preventDefault(); focusBar(); return; }
+        if (e.altKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+            const cur = selected ? indexOfItem(order, selected.kind, selected.label) : -1;
+            const n = stepItem(order, cur, e.key === 'ArrowDown' ? 1 : -1);
+            if (n) { e.preventDefault(); goTo(`${n.kind}:${normalizeTag(n.label)}`); }
+            return;
+        }
+        if (e.key === 'Escape' && fullscreen && !selected && !galleyLabel && onToggleFullscreen) { e.preventDefault(); onToggleFullscreen(); }
     };
 
     if (!page) {
@@ -1024,44 +1104,47 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
     }
 
     const scale = canvasWidth > 0 ? canvasWidth / page.width : 1;
-    const fontPx = Math.min(18, Math.max(11, scale * 9));
-
-    const renderPanel = () => {
-        if (!panel || panelIdx < 0) return null;
-        const item: PanelItem = order[panelIdx];
-        const common: CommonPanelProps = { item, index: panelIdx, total: order.length, onClose: closePanel, narrow, width: panelWidth, onResizeStart: startResize, fillThreshold, aiConfig,
-            onPrev: panelIdx > 0 ? () => goPanel(-1) : undefined, onNext: panelIdx < order.length - 1 ? () => goPanel(1) : undefined };
-        if (item.kind === 'text') {
-            const f = editableFrames.find(x => normalizeTag(x.label) === normalizeTag(item.label));
-            if (!f) return null;
-            const k = normalizeTag(f.label);
-            return <TextPanelHost common={common} frame={f} store={store} renderedTexts={renderedTexts} onChange={handleChange}
-                placeholder={placeholders?.[k]} forcedBreak={forcedBreakLabels?.has(k)} intertitleRule={interMax.get(k) ?? null}
-                fitCtl={buildStories ? { ui: fitUi[k], bodyOk: bodyLabels.has(k), onFit: l => fitFrames([l]), onUndo: undoFit } : undefined} />;
-        }
-        const rect = photoRects.find(r => normalizeTag(r.label) === normalizeTag(item.label));
-        if (!rect) return null;
-        const photo = imageForLabel(images, rect.label);
-        const px = photo ? dims.get(photo.file) : null;
-        const [x0, y0, x1, y1] = rect.bounds;
-        const ppi = px ? effectivePpi(px.w, px.h, x1 - x0, y1 - y0) : null;
-        const captionFrames = pairPhotoCaptions(rect, editableFrames, photoRects).flatMap(c => {
-            const f = editableFrames.find(x => normalizeTag(x.label) === normalizeTag(c.label));
-            return f ? [{ role: c.role, label: c.label, frame: f }] : [];
-        });
-        return <PhotoPanelHost common={common} store={store} renderedTexts={renderedTexts} photo={photo} ppi={ppi} pxSize={px} captionFrames={captionFrames}
-            onChange={handleChange} placeholders={placeholders} forcedBreakLabels={forcedBreakLabels} onPickPhoto={() => pickPhoto(rect.label)} onDropFile={files => takeFile(rect.label, files)}
-            onRemovePhoto={() => onRemoveImage?.(rect.label)} />;
-    };
+    const fontPx = fontPxForScale(scale);
 
     const rec = imgsRef.current[page.index];
     const pageStale = !!rec && rec.ver < verRef.current;
     const imgPath = rec ? (rec.clean || rec.png) : '';
-    const panelLabelKey = panel ? normalizeTag(panel.label) : null;
+    const galleyKey = galleyFrame ? normalizeTag(galleyFrame.label) : null;
+    const remeasureKey = `${zoom}|${safeIdx}|${canvasWidth}|${galleyKey ?? ''}`;
+
+    // Barra flotante del marco seleccionado en esta página
+    const barTextFrame = selectedShort && selectedTextRect ? selectedTextRect.frame : null;
+    const barPhotoRect = selected?.kind === 'photo' ? imageRects.find(r => normalizeTag(r.label) === normalizeTag(selected.label)) : undefined;
+    const renderBar = () => {
+        if (barTextFrame) {
+            const k = normalizeTag(barTextFrame.label);
+            return (
+                <AnchoredBar key={`text:${k}`} anchorKey={`text:${k}`} containerRef={areaRef} remeasureKey={remeasureKey} ariaLabel={`Herramientas de ${barTextFrame.label}`} onEscape={focusSelected}>
+                    {place => <TextBarHost place={place} frame={barTextFrame} store={store} renderedTexts={renderedTexts} fillThreshold={fillThreshold} aiConfig={aiConfig}
+                        onChange={handleChange} intertitleRule={interMax.get(k) ?? null} />}
+                </AnchoredBar>
+            );
+        }
+        if (barPhotoRect) {
+            const photo = imageForLabel(images, barPhotoRect.label);
+            const px = photo ? dims.get(photo.file) : null;
+            const [x0, y0, x1, y1] = barPhotoRect.bounds;
+            const ppi = px ? effectivePpi(px.w, px.h, x1 - x0, y1 - y0) : null;
+            const captions = pairPhotoCaptions(barPhotoRect, editableFrames, photoRects).filter(c => editableFrames.some(x => normalizeTag(x.label) === normalizeTag(c.label)));
+            const k = normalizeTag(barPhotoRect.label);
+            return (
+                <AnchoredBar key={`photo:${k}`} anchorKey={`photo:${k}`} containerRef={areaRef} remeasureKey={remeasureKey} ariaLabel={`Herramientas de la foto ${barPhotoRect.label}`} onEscape={focusSelected}>
+                    {() => <PhotoBar label={barPhotoRect.label} fileName={photo?.file.name} ppi={ppi} pxSize={px} captions={captions.map(c => ({ label: c.label, role: c.role }))}
+                        onPick={() => pickPhoto(barPhotoRect.label)} onRemove={() => onRemoveImage?.(barPhotoRect.label)} onGoCaption={l => goTo(`text:${normalizeTag(l)}`)} />}
+                </AnchoredBar>
+            );
+        }
+        return null;
+    };
 
     return (
-        <div className={`flex flex-col min-h-0 ${className}`}>
-            <div className="flex items-center justify-between gap-3 px-4 py-2 bg-white border-b border-gray-200 shrink-0 flex-wrap">
+        <div className={`flex flex-col min-h-0 ${className}`} data-fullscreen={fullscreen ? 'on' : 'off'} data-testid="page-editor" onKeyDown={onRootKeyDown}>
+            <div className={`flex items-center justify-between gap-3 px-4 bg-white border-b border-gray-200 shrink-0 ${fullscreen ? 'py-1 flex-nowrap overflow-x-auto' : 'py-2 flex-wrap'}`} data-testid="editor-toolbar">
                 <div className="flex items-center gap-1">
                     <button onClick={() => setPageIdx(Math.max(0, safeIdx - 1))} disabled={safeIdx === 0}
                         className="p-1.5 rounded-lg text-gray-600 hover:bg-gray-100 disabled:opacity-30" title="Página anterior"><ChevronLeft size={16} /></button>
@@ -1104,8 +1187,16 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
                     <div className="flex items-center gap-1">
                         <button onClick={() => setZoom(z => Math.max(0.4, +(z - 0.2).toFixed(1)))} className="p-1.5 rounded-lg text-gray-600 hover:bg-gray-100" title="Alejar"><ZoomOut size={16} /></button>
                         <button onClick={() => setZoom(1)} className="text-xs font-bold text-gray-600 w-12 text-center hover:text-indigo-600" title="Ajustar al ancho">{Math.round(zoom * 100)}%</button>
-                        <button onClick={() => setZoom(z => Math.min(3, +(z + 0.2).toFixed(1)))} className="p-1.5 rounded-lg text-gray-600 hover:bg-gray-100" title="Acercar"><ZoomIn size={16} /></button>
+                        <button onClick={() => setZoom(z => Math.min(MAX_FRAME_ZOOM, +(z + 0.2).toFixed(1)))} className="p-1.5 rounded-lg text-gray-600 hover:bg-gray-100" title="Acercar"><ZoomIn size={16} /></button>
                     </div>
+                    {onToggleFullscreen && (
+                        <button onClick={onToggleFullscreen} aria-pressed={fullscreen} data-testid="toggle-fullscreen"
+                            className={`p-1.5 rounded-lg ${fullscreen ? 'bg-indigo-50 text-indigo-600' : 'text-gray-600 hover:bg-gray-100'}`}
+                            title={fullscreen ? 'Salir de pantalla completa' : 'Pantalla completa: oculta las barras del navegador y la cabecera'}
+                            aria-label={fullscreen ? 'Salir de pantalla completa' : 'Pantalla completa'}>
+                            {fullscreen ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
+                        </button>
+                    )}
                 </div>
             </div>
 
@@ -1121,8 +1212,25 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
                     e.target.value = '';
                 }}
             />
-            <div className="flex flex-1 min-h-0">
-            <div className="flex-1 min-w-0 overflow-auto bg-gray-100 p-6 pb-12">
+            <div ref={rowRef} className={`flex flex-1 min-h-0 ${narrow ? 'flex-col' : ''}`}>
+                {galleyFrame && (
+                    <>
+                        <GalleyHost frame={galleyFrame} store={store} renderedTexts={renderedTexts} fillThreshold={fillThreshold} aiConfig={aiConfig}
+                            onChange={handleChange} intertitleRule={interMax.get(galleyKey!) ?? null} options={galleyOptions} onSelectLabel={selectLabel} onClose={closeGalley}
+                            placeholder={placeholders?.[galleyKey!]} forcedBreak={!!forcedBreakLabels?.has(galleyKey!)}
+                            fitCtl={buildStories ? { ui: fitUi[galleyKey!], bodyOk: bodyLabels.has(galleyKey!), onFit: l => fitFrames([l]), onUndo: undoFit } : undefined}
+                            style={narrow ? { height: '45%' } : { width: `${effSplit * 100}%` }} className="shrink-0" />
+                        {!narrow && (
+                            <div role="separator" aria-orientation="vertical" tabIndex={0} aria-label="Cambiar el reparto entre el texto y la página (flechas izquierda y derecha)"
+                                aria-valuemin={10} aria-valuemax={90} aria-valuenow={Math.round(effSplit * 100)} data-testid="galley-divider"
+                                onPointerDown={startSplit} onKeyDown={onSplitKey}
+                                className="w-1.5 shrink-0 cursor-col-resize bg-gray-200 hover:bg-indigo-300 focus-visible:bg-indigo-400 outline-none touch-none" />
+                        )}
+                    </>
+                )}
+                <div ref={areaRef} className="relative flex-1 min-w-0 min-h-0 overflow-hidden" data-testid="page-area">
+                    <div ref={scrollerRef} className="absolute inset-0 overflow-auto bg-gray-100 p-6 pb-12" data-testid="page-scroller"
+                        onClick={e => { if (e.target === e.currentTarget) { lastPick.current = null; setSelected(null); } }}>
                 <div
                     ref={canvasRef}
                     data-overlays={overlays ? 'on' : 'off'}
@@ -1146,7 +1254,7 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
                             <PhotoBox key={`img-${r.label}-${r.frameId}`} r={r} pageW={page.width} pageH={page.height}
                                 photo={photo} px={photo ? dims.get(photo.file) : null} renderedImagesSig={renderedImagesSig}
                                 dropping={dropKey === key} hover={hoverKey === key} isSel={selectedKey === key}
-                                active={panel?.kind === 'photo' && panelLabelKey === normalizeTag(r.label)} />
+                                active={false} />
                         );
                     })}
 
@@ -1162,7 +1270,7 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
                         return (
                             <TextBox key={r.key} r={r} store={store} pageW={page.width} pageH={page.height}
                                 renderedText={renderedTextOf(renderedTexts, f.label)} fillThreshold={fillThreshold} fontPx={fontPx}
-                                hover={hover} isSel={isSel} active={panel?.kind === 'text' && panelLabelKey === normalizeTag(f.label)} h={handlers}
+                                hover={hover} isSel={isSel} inGalley={galleyKey === normalizeTag(f.label)} h={handlers}
                                 placeholder={placeholders?.[normalizeTag(f.label)]} forcedBreak={!!forcedBreakLabels?.has(normalizeTag(f.label))} />
                         );
                     })}
@@ -1177,7 +1285,7 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
                         onMouseLeave={() => setHoverKey(null)}
                     />
 
-                    {/* 4) Capa superior: botones de foto (📷) y de panel; siempre por encima de cualquier texto, también el que se edita */}
+                    {/* 4) Capa superior: botones de foto (📷) y de la galera; siempre por encima de cualquier texto, también el que se edita */}
                     {onAssignImage && imageRects.map(r => (
                         <PhotoTop key={`top-${r.label}-${r.frameId}`} r={r} pageW={page.width} pageH={page.height}
                             photo={imageForLabel(images, r.label)} isSel={selectedKey === `photo:${normalizeTag(r.label)}`} h={handlers} />
@@ -1191,12 +1299,13 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
                             bodyOk={bodyLabels.has(normalizeTag(r.frame.label))} renderedText={renderedTextOf(renderedTexts, r.frame.label)} ui={fitUi[normalizeTag(r.frame.label)]}
                             isSel={selectedKey === `text:${normalizeTag(r.frame.label)}`} h={handlers} />
                     ))}
-                    {selected?.kind === 'text' && onPage.filter(r => r.primary && normalizeTag(r.frame.label) === normalizeTag(selected.label)).map(r => (
+                    {selected?.kind === 'text' && !selectedShort && !galleyKey && onPage.filter(r => r.primary && normalizeTag(r.frame.label) === normalizeTag(selected.label)).map(r => (
                         <TextTop key={`top-${r.key}`} r={r} pageW={page.width} pageH={page.height} h={handlers} />
                     ))}
                 </div>
-            </div>
-            {renderPanel()}
+                    </div>
+                    {renderBar()}
+                </div>
             </div>
         </div>
     );
