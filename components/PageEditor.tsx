@@ -3,25 +3,29 @@ import type { IntertitleRule } from '../utils/textMarkup';
 import { ChevronLeft, ChevronRight, ZoomIn, ZoomOut, Eye, EyeOff, RefreshCw, Loader2, AlertCircle, CornerDownRight, ImagePlus, Replace, X, Maximize2, Minimize2, Camera, Crosshair, AlignJustify, Columns2 } from 'lucide-react';
 import { AnalysisResult, FrameAnalysis, IDMLStory, UploadedImage } from '../types';
 import { assetUrl, previewTexts, analyzeIdml, copyfitStories } from '../services/previewApi';
-import { describeFit, hasFitParagraphs, isBodyStory, shouldShowFit, textHash, type StoryFit } from '../utils/copyfit';
+import { fitParaMeta } from '../utils/staleFit';
+import { AutoRefit, type AutoRefitToken } from '../utils/autoRefit';
+import { balanceHint, describeFit, fitFromResult, hasFitParagraphs, isBodyStory, shouldShowFit, textHash, type BalanceHint, type StoryFit } from '../utils/copyfit';
+import { useFitProposals, type FitProposalApi, type Proposal } from './useFitProposals';
+import { FitProposals } from './FitProposals';
 import { getImageInfo } from '../utils/imageFit';
 import { normalizeTag } from '../utils/tagUtils';
 import { folioLabelSet } from '../utils/folio';
-import { handleLineBreakKey } from '../utils/domText';
+import { handleLineBreakKey, replaceTextUndoable } from '../utils/domText';
 import type { AiConfig } from '../services/gemini';
 import { GalleyEditor, type GalleyOption } from './GalleyEditor';
 import { AnchoredBar, PhotoBar, TextBar } from './FloatingBars';
-import { PPI_STYLE, type FitState } from './FrameControls';
+import { BalanceBadge, PPI_STYLE, type FitState } from './FrameControls';
 import { OversetTextarea } from './OversetTextarea';
 import { oversetView, oversetTitle } from '../utils/overset';
-import { getShowOverlays, setShowOverlays, getGalleySplit, setGalleySplit } from '../utils/typography';
+import { getShowOverlays, setShowOverlays, getGalleySplit, setGalleySplit, getAutoRefit } from '../utils/typography';
 import { frameMode, clampSplit, zoomForFrame, scrollToCenter, fontPxForScale, GALLEY_STEP, MAX_FRAME_ZOOM } from '../utils/editorLayout';
 import {
     REFRESH_DEBOUNCE_MS, RefreshCoordinator, classifyCount, isLeyendaLabel, isEditableFrame, isEditableLabel, sanitizePlainText, textsDiffer, textsForFrames,
     CountState, PpiLevel, effectivePpi, classifyPpi, withRenderOverset, imageForLabel, imagesSignature, isImageRendered, isEstimated, toDisplayText, fromDisplayText,
     PanelItemKind, buildReadingOrder, indexOfItem, stepItem, pairPhotoCaptions,
     PageBox, LastPick, boxKey, boxesAt, photoBoxAt, cycleSelect, describeItem, CYCLE_TOLERANCE_PX,
-    DraftStore, Debouncer, DebouncedSync, PageImgRec, mergePageImages, pickScale, pageNeedsRender, gapLabel, mergeGaps,
+    DraftStore, Debouncer, DebouncedSync, PageImgRec, mergePageImages, pickScale, pageNeedsRender, gapLabel, breakLabel, breakTitle, mergeGaps,
 } from '../utils/pageEditor';
 
 /** Lo que el padre puede pedir al editor (p. ej. antes de cerrar, exportar o cambiar de modo). */
@@ -99,6 +103,10 @@ const cardStyleFor = (bounds: [number, number, number, number], pageW: number, p
 
 const renderedTextOf = (renderedTexts: Record<string, string>, label: string): string | undefined =>
     renderedTexts[label] ?? renderedTexts[normalizeTag(label)];
+
+/** Pocas palabras para cuadrar las columnas de un marco de cuerpo, a partir de la medida del último render (≈ si el texto cambió). */
+const frameBalanceHint = (f: FrameAnalysis, text: string, renderedText: string | undefined): BalanceHint | null =>
+    isLeyendaLabel(f.label) ? null : balanceHint({ text, renderedText, emptyLast: f.emptyLast, oversetChars: f.oversetChars, cpl: f.cpl, lastFill: f.lastFill, chars: f.chars, words: f.words });
 
 /** Texto actual de un marco (borrador): solo el componente que lo usa se repinta al escribir. */
 const useDraft = (store: DraftStore, label: string): string => {
@@ -221,7 +229,9 @@ const TextBox = memo<{
     r: RectView; store: DraftStore; pageW: number; pageH: number; renderedText?: string; fillThreshold: number; fontPx: number;
     /** `inGalley`: la nota se escribe en la galera; en la página queda resaltada y se ve la página real (no hay textarea encima). */
     hover: boolean; isSel: boolean; inGalley: boolean; h: BoxHandlers; placeholder?: string; forcedBreak: boolean;
-}>(({ r, store, pageW, pageH, renderedText, fillThreshold, fontPx, hover, isSel, inGalley, h, placeholder, forcedBreak }) => {
+    /** Marco de cuerpo (TEXTOGENERAL...): muestra cuántas palabras faltan o sobran para cuadrar las columnas. */
+    bodyOk: boolean;
+}>(({ r, store, pageW, pageH, renderedText, fillThreshold, fontPx, hover, isSel, inGalley, h, placeholder, forcedBreak, bodyOk }) => {
     const f = r.frame;
     const key = `text:${normalizeTag(f.label)}`;
     const text = useDraft(store, f.label);
@@ -229,6 +239,7 @@ const TextBox = memo<{
     const ov = useMemo(() => oversetView(f, text, renderedText, isLeyendaLabel(f.label)), [f, text, renderedText]);
     const style2 = STATE_STYLE[st.state];
     const dirty = st.estimated;
+    const hint = useMemo(() => bodyOk ? frameBalanceHint(f, text, renderedText) : null, [bodyOk, f, text, renderedText]);
     const capTitle = st.estimated
         ? 'Estimado: la capacidad es la medida con el texto del último render; se afina al actualizar la vista'
         : 'Capacidad medida con el texto actual de este marco (cambia con sus saltos de párrafo y su longitud de palabra)';
@@ -298,6 +309,11 @@ const TextBox = memo<{
                     {st.state === 'fit' && ' · cabe'}
                     {st.state === 'empty' && ' · vacío'}
                 </span>
+                {hint && <BalanceBadge hint={hint} className="ml-1 text-[10px] leading-none" />}
+                {bodyOk && st.state !== 'empty' && f.breaks?.map(b => (
+                    <span key={`${b.kind}:${b.column}:${b.text}`} data-testid="break-note" title={breakTitle(b)}
+                        className="ml-1 px-1 py-0.5 rounded bg-amber-300 text-gray-900">{breakLabel(b, st.estimated)}</span>
+                ))}
                 {f.gaps?.map(g => (
                     <span key={`${g.frameId}:${g.column}`} data-testid="gap-note" title="Hueco al pie de la columna: las reglas de separación (conservar con siguiente, líneas juntas...) dejaron espacio sin usar mientras la historia sigue en la columna siguiente"
                         className="ml-1 px-1 py-0.5 rounded bg-amber-300 text-gray-900">{gapLabel(g)}</span>
@@ -378,21 +394,53 @@ const FitButton: React.FC<{ r: RectView; pageW: number; pageH: number; ui: FitUi
     );
 };
 
+/** "≈ ajuste anterior": la nota se editó después de Ajustar y se muestra con el último ajuste como aproximación (se reajusta sola en unos segundos). */
+const ApproxChip: React.FC<{ r: RectView; pageW: number; pageH: number; isSel: boolean; offset: number; busy: boolean }> = ({ r, pageW, pageH, isSel, offset, busy }) => {
+    const pillW = usePillWidth(`text:${normalizeTag(r.frame.label)}`);
+    return (
+        <div style={cardStyleFor(r.bounds, pageW, pageH)} className="absolute z-40 pointer-events-none">
+            <span data-ov={isSel ? undefined : ''} data-testid="fit-approx" data-fit-label={r.frame.label}
+                title="El texto cambió desde «Ajustar»: se muestra con el último ajuste de tipografía como aproximación y se reajusta solo en unos segundos (o al exportar)."
+                style={{ right: pillW + 4 + offset }}
+                className="absolute top-full mt-0.5 flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] leading-none font-bold whitespace-nowrap shadow bg-amber-100 border border-amber-400 text-amber-900">
+                {busy ? <Loader2 size={10} className="animate-spin" /> : null} ≈ ajuste anterior
+            </span>
+        </div>
+    );
+};
+
+/** Versión compacta de la propuesta del escalón siguiente de Ajustar, bajo la etiqueta del marco: abre la galera, donde está la propuesta con previsualización. */
+const ProposalChip = memo<{ r: RectView; pageW: number; pageH: number; proposal: Proposal; isSel: boolean; h: BoxHandlers }>(({ r, pageW, pageH, proposal, isSel, h }) => (
+    <div style={cardStyleFor(r.bounds, pageW, pageH)} className="absolute z-40 pointer-events-none">
+        <button type="button" data-ov={isSel ? undefined : ''} data-testid="fit-proposal-chip" data-fit-label={r.frame.label}
+            onClick={() => { h.selectItem('text', r.frame.label); h.openGalley('text', r.frame.label); }} onMouseDown={e => e.preventDefault()}
+            title={`${proposal.message} Abre la galera para ver la propuesta con previsualización.`}
+            className="pointer-events-auto absolute right-0 top-full mt-[22px] flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] leading-none font-bold whitespace-nowrap shadow bg-indigo-600 text-white hover:bg-indigo-700 focus-visible:ring-2 focus-visible:ring-indigo-600">
+            {proposal.busy ? <Loader2 size={10} className="animate-spin" /> : <AlignJustify size={10} />} {proposal.message}
+        </button>
+    </div>
+));
+
 /** Botón "Ajustar" del marco, junto a su etiqueta: solo si el marco es de cuerpo y lo necesita (sobra texto, falta texto o huecos) y no está ya ajustado. Se suscribe a su propio texto: escribir en otro marco no lo repinta. */
 const FitTop = memo<{ r: RectView; store: DraftStore; pageW: number; pageH: number; fillThreshold: number; bodyOk: boolean; renderedText?: string; ui: FitUi | undefined; isSel: boolean; h: BoxHandlers }>(
     ({ r, store, pageW, pageH, fillThreshold, bodyOk, renderedText, ui, isSel, h }) => {
         const f = r.frame;
         const text = useDraft(store, f.label);
         const hasFit = useSyncExternalStore(store.subscribeAll, () => !!store.getFit(normalizeTag(f.label)));
+        const approx = useSyncExternalStore(store.subscribeAll, () => !!store.getStaleFit(normalizeTag(f.label)));
         const st = classifyCount(text, f.capacityChars, f.capacityWords, fillThreshold, false, isLeyendaLabel(f.label));
         const show = shouldShowFit({
             state: st.state, hasGaps: !!f.gaps?.length,
+            hasBreaks: !!f.breaks?.length && !isEstimated(text, renderedText), // como emptyLast: la medida es del último render
             emptyLast: isEstimated(text, renderedText) ? 0 : f.emptyLast, // la medida es del último render: si el texto cambió, no vale
             eligible: bodyOk && hasFitParagraphs(text), hasFit,
             done: !!ui?.hash && !ui.busy && ui.hash === textHash(text), busy: ui?.busy,
         });
-        if (!show) return null;
-        return <FitButton r={r} pageW={pageW} pageH={pageH} ui={ui} isSel={isSel} h={h} />;
+        if (!show && !approx) return null;
+        return <>
+            {show && <FitButton r={r} pageW={pageW} pageH={pageH} ui={ui} isSel={isSel} h={h} />}
+            {approx && <ApproxChip r={r} pageW={pageW} pageH={pageH} isSel={isSel} offset={show ? 76 : 0} busy={!!ui?.busy} />}
+        </>;
     },
 );
 
@@ -450,6 +498,9 @@ interface FitControl {
     bodyOk: boolean;
     onFit: (label: string) => void;
     onUndo: (label: string) => void;
+    /** Propuesta del escalón siguiente (intertítulo / IA) y sus acciones. */
+    proposal?: Proposal;
+    api?: FitProposalApi;
 }
 
 interface FrameTextProps {
@@ -464,14 +515,26 @@ const GalleyHost: React.FC<FrameTextProps & {
     const text = useDraft(store, frame.label);
     useSyncExternalStore(store.subscribeAll, () => store.version); // el ajuste se descarta al editar
     const hasFit = !!store.getFit(normalizeTag(frame.label));
+    const approx = !!store.getStaleFit(normalizeTag(frame.label));
+    const key = normalizeTag(frame.label);
+    const { proposal, api } = fitCtl ?? {};
+    const proposalNode = proposal && api && !fitCtl?.ui?.busy ? (
+        <FitProposals p={proposal} h={{
+            onAccept: () => { void api.accept(key, frame.label); }, onReject: () => api.reject(key, frame.label),
+            onTitle: t => api.setTitle(key, t), onRemeasure: () => { void api.remeasure(key, frame.label); },
+            onDecide: (w, a) => { void api.decide(key, frame.label, w, a); },
+        }} />
+    ) : undefined;
     const fit: FitState | undefined = fitCtl && fitCtl.bodyOk && !isLeyendaLabel(frame.label)
-        ? { busy: !!fitCtl.ui?.busy, hasFit, message: fitCtl.ui?.message, ok: fitCtl.ui?.ok, canRun: hasFitParagraphs(text),
+        ? { busy: !!fitCtl.ui?.busy, hasFit, approx, auto: getAutoRefit(), message: fitCtl.ui?.message, ok: fitCtl.ui?.ok, canRun: hasFitParagraphs(text),
+            proposal: proposalNode, proposalSummary: proposal && !fitCtl?.ui?.busy ? proposal.message : undefined,
             onFit: () => fitCtl.onFit(frame.label), onUndo: () => fitCtl.onUndo(frame.label) }
         : undefined;
+    const hint = useMemo(() => fitCtl?.bodyOk ? frameBalanceHint(frame, text, renderedTextOf(renderedTexts, frame.label)) : null, [fitCtl?.bodyOk, frame, text, renderedTexts]);
     return <GalleyEditor label={frame.label} options={options} onSelectLabel={onSelectLabel} onClose={onClose}
         text={text} onTextChange={t => onChange(frame.label, t)} placeholder={placeholder} forcedBreak={forcedBreak}
         status={statusFor(text, frame, renderedTexts, fillThreshold)} overset={oversetView(frame, text, renderedTextOf(renderedTexts, frame.label), isLeyendaLabel(frame.label))}
-        fillThreshold={fillThreshold} aiConfig={aiConfig} intertitleRule={intertitleRule} gaps={frame.gaps} fit={fit} style={style} className={className} />;
+        fillThreshold={fillThreshold} aiConfig={aiConfig} intertitleRule={intertitleRule} gaps={frame.gaps} breaks={fitCtl?.bodyOk && !isLeyendaLabel(frame.label) ? frame.breaks ?? undefined : undefined} breaksApprox={isEstimated(text, renderedTextOf(renderedTexts, frame.label))} fit={fit} balanceHint={hint} style={style} className={className} />;
 };
 
 const TextBarHost: React.FC<FrameTextProps & { place: React.ComponentProps<typeof TextBar>['place'] }> = ({ frame, store, renderedTexts, fillThreshold, aiConfig, onChange, intertitleRule, place }) => {
@@ -890,12 +953,41 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
         refreshTimer.trigger();
     }, [store, sync, refreshTimer]);
 
-    // "Ajustar": microajuste de tracking por párrafo calculado en el backend (sin IA); vale para el texto actual de cada historia
+    // Propuestas de los escalones B (intertítulo) y C (IA a medida) cuando Ajustar no basta
+    const fitFramesRef = useRef<(labels: string[], auto?: AutoRefitToken) => Promise<void>>(async () => {});
+    const setTextUndoable = useCallback((label: string, text: string) => {
+        // En la galera la edición se hace con execCommand: Ctrl+Z la deshace como cualquier otra
+        const ta = document.querySelector<HTMLTextAreaElement>(`textarea[data-galley-edit="${label.replace(/"/g, '\\"')}"]`);
+        if (ta && replaceTextUndoable(ta, toDisplayText(text))) return;
+        handleChange(label, text);
+    }, [handleChange]);
+    const fitProposals = useFitProposals({
+        store,
+        getTexts: currentTexts,
+        getBuild: () => storiesXmlRef.current,
+        getAnalysis: () => analysisRef.current,
+        getFrame: label => analysisRef.current.frames.find(f => normalizeTag(f.label) === normalizeTag(label)),
+        getRule: key => interMax.get(key) ?? null,
+        getAi: () => aiConfig,
+        setText: setTextUndoable,
+        refresh: () => refreshRef.current() as unknown as Promise<void>,
+        refit: async label => {
+            // espera a que el refresco deje el análisis nuevo (el job de /copyfit sale de ahí)
+            await new Promise(r => setTimeout(r, 60));
+            await fitFramesRef.current([label]);
+        },
+        payload: texts => payloadRef.current(texts),
+        pageIndex: () => pageIndexRef.current,
+    });
+    const beginProposalsRef = useRef(fitProposals.begin);
+    beginProposalsRef.current = fitProposals.begin;
+
+    // "Ajustar": escalón A (tipografía) calculado en el backend (sin IA); vale para el texto actual de cada historia
     const [fitUi, setFitUi] = useState<Record<string, FitUi>>({});
-    const fitFrames = useCallback(async (labels: string[]) => {
+    const fitFrames = useCallback(async (labels: string[], auto?: AutoRefitToken) => {
         const build = storiesXmlRef.current;
         if (!build || labels.length === 0) return;
-        sync.flush();
+        if (!auto) sync.flush();
         const texts = currentTexts();
         const keys = labels.map(l => normalizeTag(l));
         const base = build(texts, { withFit: false });
@@ -903,35 +995,47 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
         const labelOf: Record<string, string> = Object.fromEntries(labels.map((l, i) => [keys[i], l]));
         labels.forEach((l, i) => { const p = Object.keys(build({ [l]: texts[l] ?? '' }, { withFit: false }))[0]; if (p) pathOf[keys[i]] = p; });
         setFitUi(cur => ({ ...cur, ...Object.fromEntries(keys.map(k => [k, { busy: true }])) }));
+        // Reajuste automático: si el redactor escribió mientras corría, el resultado ya no es de su texto y se descarta
+        const dropped = () => !!auto && (auto.controller.signal.aborted || keys.some(k => textHash(store.get(k)) !== textHash(texts[labelOf[k]] ?? '')));
+        const clearBusy = () => setFitUi(cur => { const n = { ...cur }; for (const k of keys) if (n[k]?.busy) delete n[k]; return n; });
         try {
-            const res = await copyfitStories(analysisRef.current.jobId, base, Object.values(pathOf));
+            const res = await copyfitStories(analysisRef.current.jobId, base, Object.values(pathOf), { signal: auto?.controller.signal });
+            if (dropped()) { clearBusy(); return; }
             let changed = false;
             const next: Record<string, FitUi> = {};
             for (const k of keys) {
                 const r = pathOf[k] ? res[pathOf[k]] : undefined;
                 if (!r) { next[k] = { message: 'No se pudo ajustar esta historia.', ok: false, hash: textHash(texts[labelOf[k]] ?? '') }; continue; }
                 if (r.applied) {
-                    store.setFit(k, Object.fromEntries(Object.entries(r.tracking).map(([i, v]) => [Number(i), v])), r.message);
+                    const fit = fitFromResult(r);
+                    store.setFit(k, fit.tracking, r.message, { scale: fit.scale, keep: fit.keep, uniform: fit.uniform, ...(base[pathOf[k]] ? fitParaMeta(base[pathOf[k]], r) : {}) });
                     changed = true;
                 }
                 const d = describeFit(r);
-                next[k] = { message: d.text, ok: d.ok, hash: textHash(texts[labelOf[k]] ?? '') };
+                next[k] = { message: auto ? `Reajustado automáticamente. ${d.text}` : d.text, ok: d.ok, hash: textHash(texts[labelOf[k]] ?? '') };
             }
             setFitUi(cur => ({ ...cur, ...Object.fromEntries(keys.map(k => [k, next[k]])) }));
             if (changed) await refreshRef.current(); // el render y la exportación llevan el tracking elegido
+            // Si aún sobra o falta texto: siguiente escalón (intertítulo, luego IA) como propuesta. Solo a mano: el reajuste automático no propone nada
+            if (auto) return;
+            for (const k of keys) {
+                const r = pathOf[k] ? res[pathOf[k]] : undefined;
+                if (r && r.status !== 'skip') beginProposalsRef.current(labelOf[k], k, r.applied ? r.after : r.before, r.before);
+            }
         } catch (err: any) {
+            if (auto) { clearBusy(); return; } // en segundo plano no se molesta: la nota sigue con el ajuste anterior y se reajustará al exportar
             const msg = err?.status === 410 ? 'El análisis expiró: pulsa «Actualizar vista» y vuelve a intentarlo.' : (err?.message || 'No se pudo ajustar');
             setFitUi(cur => ({ ...cur, ...Object.fromEntries(keys.map(k => [k, { message: msg, ok: false, hash: textHash(texts[labelOf[k]] ?? '') }])) }));
         }
     }, [currentTexts, store, sync]);
-    const fitFramesRef = useRef(fitFrames);
     fitFramesRef.current = fitFrames;
     const undoFit = useCallback((label: string) => {
         const k = normalizeTag(label);
         store.setFit(k, null);
+        fitProposals.clear(k);
         setFitUi(cur => ({ ...cur, [k]: { message: 'Ajuste deshecho: el tracking vuelve al del estilo.', ok: true } }));
         refreshRef.current();
-    }, [store]);
+    }, [store, fitProposals.clear]);
     // Un texto que cambia invalida el resultado (y el ajuste, que descarta el DraftStore): el mensaje ya no aplica y el botón vuelve a poder mostrarse
     useEffect(() => store.subscribeAll(() => {
         setFitUi(cur => {
@@ -942,6 +1046,42 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
             return n;
         });
     }), [store]);
+
+    // Reajuste automático en segundo plano de las notas con ajuste obsoleto (ver utils/autoRefit.ts): escalón A, sin IA ni propuestas
+    const fitUiRef = useRef(fitUi);
+    fitUiRef.current = fitUi;
+    const refreshingRef = useRef(refreshing);
+    refreshingRef.current = refreshing;
+    const autoRefitRef = useRef<AutoRefit | null>(null);
+    useEffect(() => {
+        const labelOfKey = (key: string) => framesRef.current.find(f => normalizeTag(f.label) === key)?.label;
+        const hashOf = (key: string) => textHash(store.get(key));
+        const auto = new AutoRefit({
+            enabled: getAutoRefit,
+            isStale: key => !!store.getStaleFit(key) && !!labelOfKey(key),
+            signature: hashOf,
+            viewReady: key => !refreshingRef.current && !isEstimated(store.get(key), renderedTextOf(renderedTextsRef.current, labelOfKey(key) ?? key)),
+            isBusy: key => !!fitUiRef.current[key]?.busy,
+            run: token => { const l = labelOfKey(token.key); return l ? fitFramesRef.current([l], token) : Promise.resolve(); },
+        });
+        autoRefitRef.current = auto;
+        const seen = new Map<string, string>();
+        const onStore = () => {
+            for (const k of Object.keys(store.fitsSnapshot())) {
+                const sig = `${hashOf(k)}|${store.getStaleFit(k) ? 1 : 0}`;
+                if (seen.get(k) === sig) continue;
+                seen.set(k, sig);
+                auto.notify(k);
+            }
+        };
+        const off = store.subscribeAll(onStore);
+        onStore(); // ajustes restaurados que ya nacen obsoletos
+        return () => { off(); auto.dispose(); if (autoRefitRef.current === auto) autoRefitRef.current = null; };
+    }, [store]);
+    // La vista terminó de actualizarse: las notas con ajuste obsoleto que esperaban pueden reajustarse
+    useEffect(() => {
+        for (const k of Object.keys(store.fitsSnapshot())) autoRefitRef.current?.ensure(k);
+    }, [renderedTexts, refreshing, store]);
 
     const handlers = useMemo<BoxHandlers>(() => ({
         onChange: handleChange,
@@ -1218,7 +1358,7 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
                         <GalleyHost frame={galleyFrame} store={store} renderedTexts={renderedTexts} fillThreshold={fillThreshold} aiConfig={aiConfig}
                             onChange={handleChange} intertitleRule={interMax.get(galleyKey!) ?? null} options={galleyOptions} onSelectLabel={selectLabel} onClose={closeGalley}
                             placeholder={placeholders?.[galleyKey!]} forcedBreak={!!forcedBreakLabels?.has(galleyKey!)}
-                            fitCtl={buildStories ? { ui: fitUi[galleyKey!], bodyOk: bodyLabels.has(galleyKey!), onFit: l => fitFrames([l]), onUndo: undoFit } : undefined}
+                            fitCtl={buildStories ? { ui: fitUi[galleyKey!], bodyOk: bodyLabels.has(galleyKey!), onFit: l => fitFrames([l]), onUndo: undoFit, proposal: fitProposals.proposals[galleyKey!], api: fitProposals } : undefined}
                             style={narrow ? { height: '45%' } : { width: `${effSplit * 100}%` }} className="shrink-0" />
                         {!narrow && (
                             <div role="separator" aria-orientation="vertical" tabIndex={0} aria-label="Cambiar el reparto entre el texto y la página (flechas izquierda y derecha)"
@@ -1271,7 +1411,8 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
                             <TextBox key={r.key} r={r} store={store} pageW={page.width} pageH={page.height}
                                 renderedText={renderedTextOf(renderedTexts, f.label)} fillThreshold={fillThreshold} fontPx={fontPx}
                                 hover={hover} isSel={isSel} inGalley={galleyKey === normalizeTag(f.label)} h={handlers}
-                                placeholder={placeholders?.[normalizeTag(f.label)]} forcedBreak={!!forcedBreakLabels?.has(normalizeTag(f.label))} />
+                                placeholder={placeholders?.[normalizeTag(f.label)]} forcedBreak={!!forcedBreakLabels?.has(normalizeTag(f.label))}
+                                bodyOk={bodyLabels.has(normalizeTag(f.label))} />
                         );
                     })}
 
@@ -1297,6 +1438,10 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
                     {buildStories && onPage.filter(r => r.primary).map(r => (
                         <FitTop key={`fit-${r.key}`} r={r} store={store} pageW={page.width} pageH={page.height} fillThreshold={fillThreshold}
                             bodyOk={bodyLabels.has(normalizeTag(r.frame.label))} renderedText={renderedTextOf(renderedTexts, r.frame.label)} ui={fitUi[normalizeTag(r.frame.label)]}
+                            isSel={selectedKey === `text:${normalizeTag(r.frame.label)}`} h={handlers} />
+                    ))}
+                    {onPage.filter(r => r.primary && fitProposals.proposals[normalizeTag(r.frame.label)] && galleyKey !== normalizeTag(r.frame.label)).map(r => (
+                        <ProposalChip key={`prop-${r.key}`} r={r} pageW={page.width} pageH={page.height} proposal={fitProposals.proposals[normalizeTag(r.frame.label)]}
                             isSel={selectedKey === `text:${normalizeTag(r.frame.label)}`} h={handlers} />
                     ))}
                     {selected?.kind === 'text' && !selectedShort && !galleyKey && onPage.filter(r => r.primary && normalizeTag(r.frame.label) === normalizeTag(selected.label)).map(r => (

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   countText, classifyCount, sanitizePlainText, isEditableLabel, textsForFrames, textsDiffer,
   applyStoryEdit, upsertBatchBlock, RefreshCoordinator, isEstimated,
-  editableText, isLeyendaLabel, insertCredit, gapLabel, mergeGaps, withRenderOverset,
+  editableText, isLeyendaLabel, insertCredit, gapLabel, breakLabel, breakTitle, mergeGaps, withRenderOverset,
   effectivePpi, classifyPpi, imageForLabel, imagesSignature, isImageRendered, assignImage, unassignImage, PPI_GOOD, PPI_WARN,
 } from '../utils/pageEditor.ts';
 import {
@@ -393,6 +393,23 @@ assert.ok(!hasForcedBreakParagraph(''));
   assert.deepEqual(t, { TITULO1: 'x' });
 }
 console.log('pageEditor (salto forzado / vacío) OK');
+
+// --- viudas, huérfanas y sílabas sueltas ---
+assert.equal(breakLabel({ kind: 'widow', column: 1 }), 'viuda en col. 1');
+assert.equal(breakLabel({ kind: 'orphan', column: 3 }), 'huérfana en col. 3');
+assert.equal(breakLabel({ kind: 'syllable', column: 2 }), 'sílaba suelta al final');
+assert.equal(breakLabel({ kind: 'widow', column: 2 }, true), '≈ viuda en col. 2', '≈ si el texto cambió desde el render');
+assert.equal(breakLabel({ kind: 'syllable', column: 2 }, true), '≈ sílaba suelta al final');
+assert.match(breakTitle({ kind: 'widow', column: 4, text: ' co. ' }), /Viuda.*«co\.».*columna 4/);
+assert.match(breakTitle({ kind: 'orphan', column: 1, text: 'Hola' }), /Huérfana.*columna 1/);
+assert.match(breakTitle({ kind: 'syllable', column: 1, text: 'co.' }), /Sílaba suelta/);
+{
+  const fr = (breaks?: any): any => ({ label: 'TEXTO1', rects: [], breaks });
+  const prev = [fr([{ kind: 'widow', column: 2, text: 'co.' }])];
+  assert.deepEqual(mergeGaps(prev, [fr(undefined)])[0].breaks, [{ kind: 'widow', column: 2, text: 'co.' }], 'página no medida: conserva');
+  assert.deepEqual(mergeGaps(prev, [fr(null)])[0].breaks, [{ kind: 'widow', column: 2, text: 'co.' }]);
+  assert.deepEqual(mergeGaps(prev, [fr([])])[0].breaks, [], 'medido sin líneas sueltas: se sustituye');
+}
 
 // --- huecos al pie de columna ---
 assert.equal(gapLabel({ column: 2, lines: 3 }), 'Columna 2: hueco de 3 líneas');

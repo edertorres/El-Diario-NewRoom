@@ -15,6 +15,27 @@ export const insertTextAtCursor = (ta: HTMLTextAreaElement, text: string): void 
 };
 
 /**
+ * Sustituye el valor completo de un `<textarea>` por `next` como si lo hubiera escrito el usuario: solo se reemplaza el tramo
+ * que cambia (prefijo y sufijo comunes quedan intactos) con `execCommand`, de modo que Ctrl+Z lo deshace y se dispara
+ * `input` (el `onChange` de React recibe el valor nuevo). Devuelve false si el navegador no lo permite (el llamador debe
+ * entonces fijar el texto por otra vía).
+ */
+export const replaceTextUndoable = (ta: HTMLTextAreaElement, next: string): boolean => {
+    const old = ta.value;
+    if (old === next) return true;
+    let i = 0;
+    while (i < old.length && i < next.length && old[i] === next[i]) i++;
+    let j = 0;
+    while (j < old.length - i && j < next.length - i && old[old.length - 1 - j] === next[next.length - 1 - j]) j++;
+    if (typeof document === 'undefined' || typeof document.execCommand !== 'function') return false;
+    ta.focus({ preventScroll: true });
+    ta.setSelectionRange(i, old.length - j);
+    const ins = next.slice(i, next.length - j);
+    const ok = ins ? document.execCommand('insertText', false, ins) : document.execCommand('delete');
+    return ok && ta.value === next;
+};
+
+/**
  * `onKeyDown` de un `<textarea>` de texto con salto forzado: Mayús+Intro (o Intro a secas si `forcedByDefault`, marcos de
  * un solo párrafo con salto forzado como CREDITO) inserta "↵" + salto de línea, que el borrador guarda como U+2028 (ver
  * toDisplayText/fromDisplayText). Devuelve true si gestionó la tecla.

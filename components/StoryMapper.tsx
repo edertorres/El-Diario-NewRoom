@@ -1,7 +1,8 @@
 
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { IDMLStory, IDMLSpread, ImageFrame, UploadedImage, AnalysisResult, FrameAnalysis } from '../types';
-import { idmlEngine } from '../services/idmlEngine';
+import { idmlEngine, imageLinkName } from '../services/idmlEngine';
+import { refitStaleFits, describeRefit } from '../services/refit';
 import { rewriteContent, smartTrim, AiConfig } from '../services/gemini';
 import { uploadFile } from '../services/driveApi';
 import { getDriveConfig, getAppConfig } from '../services/driveService';
@@ -16,10 +17,10 @@ import { MonacoEditor } from './MonacoEditor';
 import { WordCountIndicator } from './WordCountIndicator';
 import { PreviewModal } from './PreviewModal';
 import { PageCanvas, CurrentCount } from './PageCanvas';
-import { analyzeIdml } from '../services/previewApi';
+import { analyzeIdml, convertIdmlToDesigncraft } from '../services/previewApi';
 import LogViewer from './LogViewer';
 import { logService } from '../services/logService';
-import { normalizeTag, parseBatchText } from '../utils/tagUtils';
+import { normalizeTag, parseBatchText, duplicateBatchLabels } from '../utils/tagUtils';
 import { upsertBatchBlock, assignImage, unassignImage, countText, isEditableLabel, isLeyendaLabel, toDisplayText, fromDisplayText } from '../utils/pageEditor';
 import { oversetView } from '../utils/overset';
 import { handleLineBreakKey } from '../utils/domText';
@@ -186,9 +187,14 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
     isVisible: boolean;
     status: 'uploading' | 'success' | 'error';
     idmlFile: UploadProgressItem | null;
+    /** .designcraft que se sube junto al IDML (mismo nombre base). */
+    designcraftFile?: UploadProgressItem | null;
     images: UploadProgressItem[];
     folderPath: string | null;
     error?: string;
+    /** Fase actual (p. ej. "Reajustando TEXTO1…") y avisos (reajustes automáticos, conversión). */
+    phase?: string;
+    notes?: string[];
   }
   const [uploadProgress, setUploadProgress] = useState<UploadProgressState>({
     isVisible: false,
@@ -1361,6 +1367,14 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
             )}
 
             <div className="flex-1 flex flex-col relative overflow-hidden bg-white">
+              {(() => {
+                const dups = duplicateBatchLabels(batchText);
+                return dups.length > 0 ? (
+                  <div className="px-3 py-1.5 text-xs bg-amber-50 border-b border-amber-200 text-amber-900" data-testid="dup-labels">
+                    Etiqueta repetida: {dups.map(d => `##${d}`).join(', ')}. Solo vale el primer bloque de cada una.
+                  </div>
+                ) : null;
+              })()}
               {/* Editor Monaco - implementación con resaltado y autocompletado */}
               <MonacoEditor
                 value={batchText}
@@ -1498,22 +1512,30 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
                   const originalFileName = stories[0]?.name?.split('/').pop() || 'document.idml';
                   const baseFileName = originalFileName.replace(/\.xml$/i, '.idml');
                   const finalFileName = buildIdmlFileName({ folderPath, baseFileName });
+                  const designcraftFileName = finalFileName.replace(/\.idml$/i, '') + '.designcraft';
+                  const imageUpdates = uploadedImages.map(img => ({ tag: img.customName, file: img.file }));
+                  const addNote = (n: string) => setUploadProgress(prev => ({ ...prev, notes: [...(prev.notes ?? []), n] }));
 
                   // Inicializar modal de progreso con el nombre del archivo
                   setUploadProgress({
                     isVisible: true,
                     status: 'uploading',
                     idmlFile: { name: finalFileName, status: 'uploading' },
+                    designcraftFile: { name: designcraftFileName, status: 'uploading' },
                     images: [],
+                    notes: [],
                     folderPath: folderPath || null
                   });
 
+                  // Los ajustes de "Ajustar" cuyo texto cambió desde que se calcularon se reajustan solos (escalón A, sin IA)
+                  const refit = await refitStaleFits(idmlEngine, storiesToUse, imageUpdates,
+                    msg => setUploadProgress(prev => ({ ...prev, phase: msg })));
+                  setUploadProgress(prev => ({ ...prev, phase: undefined }));
+                  const refitNote = describeRefit(refit);
+                  if (refitNote) addNote(refitNote);
+
                   // Sincronizar imágenes del sidebar al motor IDML
                   if (uploadedImages.length > 0) {
-                    const imageUpdates = uploadedImages.map(img => ({
-                      tag: img.customName,
-                      file: img.file
-                    }));
                     await idmlEngine.bulkUpdateImages(imageUpdates);
                   }
 
@@ -1532,6 +1554,22 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
                     idmlFile: prev.idmlFile ? { ...prev.idmlFile, status: 'success' } : null
                   }));
 
+                  // .designcraft con el mismo contenido y ajustes; si falla, el IDML ya está subido
+                  try {
+                    setUploadProgress(prev => ({ ...prev, phase: 'Generando .designcraft…' }));
+                    // con vínculos relativos las fotos están junto al IDML y se incrustan en el .designcraft
+                    const dcImages = useRelativeLinks ? uploadedImages.map(img => ({ name: imageLinkName(img.customName, img.file), file: img.file as Blob })) : [];
+                    const { designcraft, warnings } = await convertIdmlToDesigncraft(new File([blob], finalFileName), dcImages);
+                    await uploadFile(designcraft, designcraftFileName, folderId);
+                    setUploadProgress(prev => ({ ...prev, designcraftFile: prev.designcraftFile ? { ...prev.designcraftFile, status: 'success' } : null }));
+                    if (warnings.length) addNote(`.designcraft: ${warnings.join('; ')}`);
+                  } catch (dcError: any) {
+                    console.error('Error generando/subiendo .designcraft:', dcError);
+                    const msg = `IDML subido; no se pudo generar el .designcraft: ${dcError.message}`;
+                    setUploadProgress(prev => ({ ...prev, designcraftFile: prev.designcraftFile ? { ...prev.designcraftFile, status: 'error', error: msg } : null }));
+                  }
+                  setUploadProgress(prev => ({ ...prev, phase: undefined }));
+
                   // Subir imágenes si hay alguna
                   if (uploadedImages.length > 0) {
                     try {
@@ -1545,7 +1583,7 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
                   // Actualizar estado final del modal después de todo
                   setUploadProgress(prev => {
                     const hasErrors = prev.images.some(img => img.status === 'error') ||
-                      (prev.idmlFile?.status === 'error');
+                      (prev.idmlFile?.status === 'error') || (prev.designcraftFile?.status === 'error');
                     return {
                       ...prev,
                       status: hasErrors ? 'error' : 'success'
@@ -1622,7 +1660,8 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
                     ...prev,
                     status: 'error',
                     error: error.message,
-                    idmlFile: prev.idmlFile ? { ...prev.idmlFile, status: 'error', error: error.message } : null
+                    idmlFile: prev.idmlFile ? { ...prev.idmlFile, status: 'error', error: error.message } : null,
+                    designcraftFile: prev.designcraftFile ? { ...prev.designcraftFile, status: 'error', error: 'No se generó: falló la subida del IDML' } : null
                   }));
                 } finally {
                   setIsUploading(false);
@@ -1702,6 +1741,43 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
                       )}
                     </div>
                   </div>
+                </div>
+              )}
+
+              {uploadProgress.phase && (
+                <div className="text-sm text-indigo-700 flex items-center gap-2"><Loader2 className="animate-spin" size={16} />{uploadProgress.phase}</div>
+              )}
+
+              {/* Progreso del .designcraft (se sube siempre junto al IDML) */}
+              {uploadProgress.designcraftFile && (
+                <div className="space-y-2">
+                  <h3 className="font-semibold text-gray-900 flex items-center gap-2">
+                    <Type size={18} className="text-indigo-600" />
+                    Archivo DesignCraft
+                  </h3>
+                  <div className={`border rounded-lg p-4 flex items-center justify-between ${uploadProgress.designcraftFile.status === 'uploading' ? 'border-indigo-300 bg-indigo-50' :
+                    uploadProgress.designcraftFile.status === 'success' ? 'border-green-300 bg-green-50' :
+                      'border-red-300 bg-red-50'
+                    }`}>
+                    <div className="flex-1">
+                      <div className="font-medium text-gray-900">{uploadProgress.designcraftFile.name}</div>
+                      {uploadProgress.designcraftFile.error && (
+                        <div className="text-sm text-red-600 mt-1">{uploadProgress.designcraftFile.error}</div>
+                      )}
+                    </div>
+                    <div className="ml-4">
+                      {uploadProgress.designcraftFile.status === 'uploading' && <Loader2 className="animate-spin text-indigo-600" size={20} />}
+                      {uploadProgress.designcraftFile.status === 'success' && <CheckCircle className="text-green-600" size={20} />}
+                      {uploadProgress.designcraftFile.status === 'error' && <XCircle className="text-red-600" size={20} />}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Avisos: reajustes automáticos y conversión */}
+              {(uploadProgress.notes ?? []).length > 0 && (
+                <div className="bg-amber-50 border border-amber-200 rounded-lg p-4 space-y-1" data-testid="upload-notes">
+                  {uploadProgress.notes!.map((n, i) => <div key={i} className="text-sm text-amber-900">{n}</div>)}
                 </div>
               )}
 

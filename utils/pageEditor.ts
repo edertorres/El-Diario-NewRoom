@@ -1,8 +1,9 @@
-import type { FrameAnalysis, FrameGap, IDMLStory, PageRender } from '../types';
+import type { FrameAnalysis, FrameBreak, FrameGap, IDMLStory, PageRender } from '../types';
 import { normalizeTag } from './tagUtils';
 import { folioLabelSet } from './folio';
 import { visibleText } from './textMarkup';
-import { fitMatches, textHash, type StoryFit } from './copyfit';
+import { fitMatches, fitStamp, textHash, type StoryFit } from './copyfit';
+import { fitHasEffect } from './staleFit';
 
 /** Espera (ms) tras la última tecla antes de pedir al backend un re-render. */
 export const REFRESH_DEBOUNCE_MS = 800;
@@ -240,6 +241,7 @@ export const upsertBatchBlock = (batchText: string, label: string, text: string)
     const body = text.replace(/(^|\n)##/g, '$1# #');
     const re = /##([^\n]+)\n([\s\S]*?)(?=\n##|$)/g;
     let m: RegExpExecArray | null;
+    batchText = batchText.replace(/\r\n?/g, '\n');
     while ((m = re.exec(batchText)) !== null) {
         if (normalizeTag(m[1]) !== key) continue;
         const start = m.index + m[0].indexOf('\n') + 1;
@@ -266,15 +268,22 @@ export class DraftStore {
 
     constructor(initial: Record<string, string> = {}, initialFits: Record<string, StoryFit> = {}) {
         this.map = { ...initial };
-        for (const [k, f] of Object.entries(initialFits)) if (fitMatches(f, this.map[k] ?? '')) this.fits[k] = f;
+        // los ajustes que ya no casan con el texto se conservan (obsoletos: no se aplican) para reajustarlos al exportar
+        for (const [k, f] of Object.entries(initialFits)) this.fits[k] = f;
     }
 
     /** Ajuste vigente de la historia (null si no hay o el texto ya no es aquel para el que se calculó). */
     getFit(key: string): StoryFit | null { return fitMatches(this.fits[key], this.map[key] ?? '') ? this.fits[key] : null; }
+    /** Último ajuste cuando ya no casa con el texto (se está escribiendo): se aplica como aproximación ("≈ ajuste anterior") y se reajusta solo. null si no hay o está vigente. */
+    getStaleFit(key: string): StoryFit | null {
+        const f = this.fits[key];
+        return fitHasEffect(f) && (this.map[key] ?? '').trim() !== '' && !fitMatches(f, this.map[key] ?? '') ? f : null;
+    }
     fitsSnapshot(): Record<string, StoryFit> { return { ...this.fits }; }
     /** Guarda (o quita con null) el ajuste de la historia para su texto ACTUAL. */
-    setFit(key: string, tracking: Record<number, number> | null, message?: string): void {
-        if (tracking && Object.keys(tracking).length > 0) this.fits[key] = { hash: textHash(this.map[key] ?? ''), tracking, message };
+    setFit(key: string, tracking: Record<number, number> | null, message?: string, extra: Pick<StoryFit, 'scale' | 'keep' | 'uniform' | 'paras' | 'styleBase'> = {}): void {
+        const has = (tracking && Object.keys(tracking).length > 0) || Object.keys(extra.scale ?? {}).length > 0 || Object.keys(extra.keep ?? {}).length > 0;
+        if (has) this.fits[key] = { hash: textHash(this.map[key] ?? ''), tracking: tracking ?? {}, ...(extra.scale ? { scale: extra.scale } : {}), ...(extra.keep ? { keep: extra.keep } : {}), ...(extra.uniform ? { uniform: extra.uniform } : {}), ...(extra.paras ? { paras: extra.paras } : {}), ...(extra.styleBase ? { styleBase: extra.styleBase } : {}), ...fitStamp(), message };
         else if (key in this.fits) delete this.fits[key];
         else return;
         this.ver++;
@@ -294,12 +303,11 @@ export class DraftStore {
     set(key: string, text: string): boolean {
         if (this.map[key] === text) return false;
         this.map[key] = text;
-        const dropped = key in this.fits && !fitMatches(this.fits[key], text);
-        if (dropped) delete this.fits[key]; // el ajuste valía para el texto anterior
+        // un ajuste que ya no casa queda obsoleto (getFit lo oculta y la exportación no lo aplica), no se borra: si el texto
+        // vuelve a ser el mismo vuelve a valer, y al exportar se reajusta solo
         this.ver++;
         this.subs.get(key)?.forEach(fn => fn());
         this.all.forEach(fn => fn());
-        if (dropped) this.onFitsChange?.(this.fitsSnapshot());
         return true;
     }
 
@@ -881,18 +889,34 @@ export const describeItem = (item: PanelItem, pageNumber: number | null): string
 export const gapLabel = (g: Pick<FrameGap, 'column' | 'lines'>): string =>
     `Columna ${g.column}: hueco de ${g.lines} ${g.lines === 1 ? 'línea' : 'líneas'}`;
 
+/** "viuda en col. 1", "huérfana en col. 3", "sílaba suelta al final" (con "≈ " si el texto cambió desde el render). */
+export const breakLabel = (b: Pick<FrameBreak, 'kind' | 'column'>, approx = false): string =>
+    `${approx ? '≈ ' : ''}${b.kind === 'widow' ? `viuda en col. ${b.column}` : b.kind === 'orphan' ? `huérfana en col. ${b.column}` : 'sílaba suelta al final'}`;
+
+/** Explicación de una línea suelta (tooltip y panel de la galera). */
+export const breakTitle = (b: Pick<FrameBreak, 'kind' | 'column' | 'text'>): string => {
+    const t = b.text.trim();
+    if (b.kind === 'widow') return `Viuda: la última línea de un párrafo («${t}») queda sola arriba de la columna ${b.column}. «Ajustar» intenta recuperarla con tracking.`;
+    if (b.kind === 'orphan') return `Huérfana: la primera línea de un párrafo («${t}») queda sola al pie de la columna ${b.column}. «Ajustar» intenta empujar el párrafo con tracking.`;
+    return `Sílaba suelta: el párrafo acaba con una línea muy corta («${t}»). «Ajustar» intenta absorberla con tracking.`;
+};
+
 /**
  * Conserva los huecos de las páginas que el último refresco no analizó: el backend solo mide las páginas
  * renderizadas (`gapPages`) y devuelve `gaps` únicamente para ellas. Un marco sin `gaps` hereda los anteriores; con
  * `gaps`, los huecos de marcos situados en páginas no analizadas se mantienen y los demás se sustituyen.
  */
-export const mergeGaps = <T extends Pick<FrameAnalysis, 'label' | 'rects'> & { gaps?: FrameGap[]; gapPages?: number[]; emptyLast?: number | null }>(prev: T[] | undefined, next: T[]): T[] => {
+export const mergeGaps = <T extends Pick<FrameAnalysis, 'label' | 'rects'> & { gaps?: FrameGap[]; gapPages?: number[]; emptyLast?: number | null; cpl?: number | null; lastFill?: number | null; breaks?: FrameBreak[] | null }>(prev: T[] | undefined, next: T[]): T[] => {
     if (!prev?.length) return next;
     const byLabel = new Map(prev.map(f => [normalizeTag(f.label), f]));
     return next.map(f => {
         const old = byLabel.get(normalizeTag(f.label))?.gaps ?? [];
         const prevEmpty = byLabel.get(normalizeTag(f.label))?.emptyLast;
-        if (f.emptyLast == null && prevEmpty != null) f = { ...f, emptyLast: prevEmpty }; // página no medida: se conserva
+        if (f.emptyLast == null && prevEmpty != null) {
+            const o = byLabel.get(normalizeTag(f.label))!;
+            f = { ...f, emptyLast: prevEmpty, cpl: f.cpl ?? o.cpl, lastFill: f.lastFill ?? o.lastFill }; // página no medida: se conserva
+        }
+        if (f.breaks == null) { const ob = byLabel.get(normalizeTag(f.label))?.breaks; if (ob) f = { ...f, breaks: ob }; } // página no medida: se conserva
         if (!f.gaps) return old.length ? { ...f, gaps: old } : f;
         const analyzed = new Set(f.gapPages ?? []);
         const pageOf = new Map(f.rects.map(r => [r.frameId, r.page]));

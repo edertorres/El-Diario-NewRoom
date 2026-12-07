@@ -348,9 +348,13 @@ def _match_labels(idml_items: List[dict], dc_items: List[dict]) -> tuple:
     return assigned, missing
 
 
-def convert_idml_to_designcraft(src, dst) -> List[str]:
+def convert_idml_to_designcraft(src, dst, images: Iterable = ()) -> List[str]:
     """Convierte un IDML en .designcraft (dst) conservando las etiquetas de script,
-    que DesignCraft no importa: se reaplican emparejando por geometría."""
+    que DesignCraft no importa: se reaplican emparejando por geometría.
+
+    `images`: rutas de las fotos que el IDML enlaza por nombre; deben estar en la carpeta de `dst`. Se reenlazan (rellenando
+    el marco sin deformar) y el .designcraft las vincula por nombre RELATIVO a su carpeta (más una miniatura incrustada):
+    abierto junto a las fotos las resuelve. El IDML puede traer una miniatura incrustada de la plantilla; así se sustituye."""
     src, dst = Path(src), Path(dst)
     if not zipfile.is_zipfile(src):
         raise DesignCraftError("El archivo no es un IDML válido (no es un ZIP)")
@@ -358,7 +362,8 @@ def convert_idml_to_designcraft(src, dst) -> List[str]:
         items = _idml_labeled_items(src)
     except (KeyError, ET.ParseError, ValueError) as e:
         raise DesignCraftError(f"IDML no válido: {e}")
-    res, warnings = _run_cli(src, [("document.inspect", {})])
+    saved = {Path(i).name.lower(): Path(i) for i in images}
+    res, warnings = _run_cli(src, [("document.inspect", {})] + ([("links.list", {})] if saved else []))
     if not res or not isinstance(res[0], dict):
         raise DesignCraftError("DesignCraft no pudo abrir el IDML")
     assigned, missing = _match_labels(items, _dc_items(res[0]))
@@ -366,7 +371,9 @@ def convert_idml_to_designcraft(src, dst) -> List[str]:
     by_label: Dict[str, List[int]] = {}
     for did, label in assigned.items():
         by_label.setdefault(label, []).append(did)
-    cmds = [("object.label", {"label": label, "ids": ids}) for label, ids in by_label.items()]
+    links = res[1] if len(res) > 1 and isinstance(res[1], list) else []
+    cmds = _relink_commands(links, saved, ("missing", "modified", "embedded")) if saved else []
+    cmds += [("object.label", {"label": label, "ids": ids}) for label, ids in by_label.items()]
     dst.parent.mkdir(parents=True, exist_ok=True)
     dst.unlink(missing_ok=True)
     cmds.append(("file.save", {"path": str(dst)}))
@@ -563,6 +570,39 @@ MAX_STORY_XML = 2 * 1024 * 1024  # por historia
 MAX_STORIES_TOTAL = 16 * 1024 * 1024
 
 
+_TEXTFRAME_RE = re.compile(r"<TextFrame\b([^>]*[^/>])>(.*?)</TextFrame>", re.S)   # no self-closing: no arrastraría el elemento siguiente
+_PARENT_STORY_RE = re.compile(r'\bParentStory="([^"]*)"')
+_WRAP_MODE_RE = re.compile(r'(<TextWrapPreference\b[^>]*?\bTextWrapMode=")(?!None")[^"]*(")')
+
+
+def story_is_empty(root: ET.Element) -> bool:
+    """La historia no tiene texto (solo espacios/saltos) ni objetos anclados: un marco con ella está "vacío"."""
+    for el in root.iter():
+        name = _local(el.tag)
+        if name == "Content" and (el.text or "").strip(" \t\r\n\u2028\u2029\ufeff"):
+            return False
+        if name in ("Rectangle", "Oval", "Polygon", "GraphicLine", "Group", "TextFrame", "Table", "Image", "EPS", "PDF", "PlacedPDF"):
+            return False
+    return True
+
+
+def unwrap_empty_frames(spread_xml: str, empty_stories: set) -> str:
+    """Pone `TextWrapMode="None"` (sin ceñido) en los marcos de texto cuya historia (`ParentStory`) está en `empty_stories`.
+    Un marco de texto vacío no tiene nada que proteger, pero su ceñido (si la plantilla lo trae) sigue empujando el texto de
+    los demás marcos que se le acercan, dejando un blanco sin explicación (solo se ve su viñeta). No toca marcos con texto,
+    fotos (Rectangle/Oval/Polygon) ni otros elementos."""
+    if not empty_stories:
+        return spread_xml
+
+    def fix(m: "re.Match") -> str:
+        ps = _PARENT_STORY_RE.search(m.group(1))
+        if not ps or ps.group(1) not in empty_stories:
+            return m.group(0)
+        body = _WRAP_MODE_RE.sub(r"\g<1>None\g<2>", m.group(2))
+        return f"<TextFrame{m.group(1)}>{body}</TextFrame>"
+    return _TEXTFRAME_RE.sub(fix, spread_xml)
+
+
 def patch_idml_stories(src: Path, dst: Path, stories: Dict[str, str]) -> set:
     """Copia `src` en `dst` sustituyendo el XML de las historias dadas ({ruta: xml}).
 
@@ -572,6 +612,7 @@ def patch_idml_stories(src: Path, dst: Path, stories: Dict[str, str]) -> set:
     """
     total = 0
     raw: Dict[str, bytes] = {}
+    empty: set = set()   # ids de las historias que quedan sin texto
     for path, xml in stories.items():
         if not isinstance(path, str) or not _STORY_PATH.fullmatch(path):
             raise ValueError(f"Ruta de historia no válida: {path!r}")
@@ -590,6 +631,8 @@ def patch_idml_stories(src: Path, dst: Path, stories: Dict[str, str]) -> set:
         if not any(_local(e.tag) == "Story" for e in root.iter()):
             raise ValueError(f"{path}: no es una historia")
         raw[path] = data
+        if story_is_empty(root):
+            empty.add(path[len("Stories/Story_"):-len(".xml")])
     import copy
     with zipfile.ZipFile(src) as zin:
         names = set(zin.namelist())
@@ -600,7 +643,12 @@ def patch_idml_stories(src: Path, dst: Path, stories: Dict[str, str]) -> set:
         with zipfile.ZipFile(tmp, "w") as zout:
             for info in zin.infolist():  # mismo orden y compresión (mimetype primero y sin comprimir)
                 data = raw.get(info.filename)
-                zout.writestr(copy.copy(info), data if data is not None else zin.read(info.filename))
+                if data is None:
+                    data = zin.read(info.filename)
+                    if empty and info.filename.startswith("Spreads/") and info.filename.endswith(".xml"):
+                        # marcos vacíos sin ceñido de texto (ver unwrap_empty_frames)
+                        data = unwrap_empty_frames(data.decode("utf-8"), empty).encode("utf-8")
+                zout.writestr(copy.copy(info), data)
     dst.unlink(missing_ok=True)  # puede ser un enlace duro al IDML del job base
     tmp.replace(dst)
     _, labels, _ = _idml_story_info(dst)
@@ -877,6 +925,23 @@ def column_gaps(pdf_lines: List[List[tuple]], pdf_pages: List[int], story_frames
     return out
 
 
+def _story_measure(fr: dict, cols: List[dict], frame_items: Dict[int, dict], sp_pages: List[dict],
+                   analyzed: set, copyfit_mod):
+    """Métricas de composición de la historia (`copyfit.measure_columns`) a partir del PDF del render, o None si no se
+    pueden saber: texto vacío, algún marco de la historia en una página que este render no midió, o sin líneas."""
+    if fr.get("chars", 0) <= 0:
+        return None
+    for fid in fr.get("frameIds", []):
+        fi = frame_items.get(fid)
+        pg, _ = _page_of(fi["bounds"] if fi else None, sp_pages)
+        if pg is None or pg not in analyzed:
+            return None
+    scols = [c for c in cols if c["story"] == fr["storyId"]]
+    if not scols or not any(c["lines"] for c in scols):
+        return None
+    return copyfit_mod.measure_columns(cols, fr["storyId"], int(fr.get("oversetChars", 0) or 0), max(1, fr["chars"]))
+
+
 def _empty_last(fr: dict, cols: List[dict], frame_items: Dict[int, dict], sp_pages: List[dict],
                 analyzed: set, copyfit_mod) -> Optional[int]:
     """Líneas libres al pie de la ÚLTIMA columna de la historia (texto que no llega al pie; 0 si llega o si sobra
@@ -886,15 +951,26 @@ def _empty_last(fr: dict, cols: List[dict], frame_items: Dict[int, dict], sp_pag
         return None
     if fr.get("oversetChars", 0) > 0:
         return 0
-    for fid in fr.get("frameIds", []):
-        fi = frame_items.get(fid)
-        pg, _ = _page_of(fi["bounds"] if fi else None, sp_pages)
-        if pg is None or pg not in analyzed:
-            return None
-    scols = [c for c in cols if c["story"] == fr["storyId"]]
-    if not scols or not any(c["lines"] for c in scols):
+    m = _story_measure(fr, cols, frame_items, sp_pages, analyzed, copyfit_mod)
+    return None if m is None else int(m["emptyLast"])
+
+
+_NON_BODY_LABEL = re.compile(r"^(TITULO|ANTETITULO|ANTE|SUBTITULO|LEYENDA|CREDITO|CHIMENEA|FOLIO|FECHA|SUMARIO|PIE|BALA|SOBRANTES|TITULAR|TENGALO)")
+
+
+def _story_breaks(fr: dict, cols: List[dict], frame_items: Dict[int, dict], sp_pages: List[dict], analyzed: set,
+                  copyfit_mod) -> Optional[List[dict]]:
+    """Viudas, huérfanas y sílabas sueltas de una nota de cuerpo (`copyfit.story_breaks`) a partir del PDF del render y de los
+    párrafos del texto compuesto: [{kind, column, text}]. None si no se pueden saber (vacía, algún marco en una página que
+    este render no midió, sin líneas) o no es una nota de cuerpo (títulos, leyendas, créditos...)."""
+    if _NON_BODY_LABEL.match(norm_label(fr.get("label"))):
         return None
-    return int(copyfit_mod.measure_columns(cols, fr["storyId"], 0, max(1, fr["chars"]))["emptyLast"])
+    sm = _story_measure(fr, cols, frame_items, sp_pages, analyzed, copyfit_mod)
+    if sm is None:
+        return None
+    from types import SimpleNamespace
+    paras = [SimpleNamespace(idx=i, text=t) for i, t in enumerate(re.split(r"[\r\n]", fr.get("composedText") or ""))]
+    return [{k: b[k] for k in ("kind", "column", "text")} for b in copyfit_mod.story_breaks(cols, fr["storyId"], paras)]
 
 
 def _intersects(a, b) -> bool:
@@ -1146,6 +1222,29 @@ def _convert_images(jobs: List[tuple]) -> None:
         list(ex.map(one, jobs))
 
 
+def _relink_commands(links: List[dict], saved: Dict[str, Path], statuses=("missing", "modified")) -> List[tuple]:
+    """Comandos que reenlazan las fotos de `saved` ({nombre en minúsculas: ruta}) a los vínculos del documento (`links.list`)."""
+    relink_cmds: List[tuple] = []
+    fit_ids: List[int] = []  # marcos gráficos con imagen reenlazada
+    for l in links:
+        if "asset" in l and l.get("status") in statuses and l.get("name", "").lower() in saved:
+            path = str(saved[l["name"].lower()])
+            uses = [u["id"] for u in l.get("uses", []) if "id" in u]
+            if uses:
+                # links.relink conserva el tamaño del gráfico viejo (se deforma con otra proporción);
+                # file.place en el marco lee las dimensiones reales de la imagen nueva.
+                relink_cmds += [("file.place", {"path": path, "frame": fid}) for fid in uses]
+                fit_ids += uses
+            else:
+                relink_cmds.append(("links.relink", {"asset": l["asset"], "path": path}))
+    if fit_ids:
+        # Nunca deformar la foto: rellenar proporcionalmente, centrada (como en prensa).
+        relink_cmds.append(("object.fittingOptions", {"ids": fit_ids, "autoFit": True,
+                           "fitting": "fillProportionally", "align": 4}))
+        relink_cmds.append(("object.fit", {"mode": "fillProportionally", "ids": fit_ids}))
+    return relink_cmds
+
+
 def analyze(idml_path, images: Iterable = (), mode: str = "page", fill_threshold: float = 0.9,
             out_dir=None, texts: Optional[Dict[str, str]] = None, pdf: bool = True, marks: bool = True,
             pages: Optional[Iterable[int]] = None, scale: Optional[float] = None, fmt: str = "png",
@@ -1240,24 +1339,7 @@ def analyze(idml_path, images: Iterable = (), mode: str = "page", fill_threshold
     warnings += state.get("map_warnings", [])
 
     # 3) Relink de fotos + textos del usuario
-    relink_cmds: List[tuple] = []
-    fit_ids: List[int] = []  # marcos gráficos con imagen reenlazada
-    for l in links:
-        if "asset" in l and l.get("status") in ("missing", "modified") and l.get("name", "").lower() in saved:
-            path = str(saved[l["name"].lower()])
-            uses = [u["id"] for u in l.get("uses", []) if "id" in u]
-            if uses:
-                # links.relink conserva el tamaño del gráfico viejo (se deforma con otra proporción);
-                # file.place en el marco lee las dimensiones reales de la imagen nueva.
-                relink_cmds += [("file.place", {"path": path, "frame": fid}) for fid in uses]
-                fit_ids += uses
-            else:
-                relink_cmds.append(("links.relink", {"asset": l["asset"], "path": path}))
-    if fit_ids:
-        # Nunca deformar la foto: rellenar proporcionalmente, centrada (como en prensa).
-        relink_cmds.append(("object.fittingOptions", {"ids": fit_ids, "autoFit": True,
-                           "fitting": "fillProportionally", "align": 4}))
-        relink_cmds.append(("object.fit", {"mode": "fillProportionally", "ids": fit_ids}))
+    relink_cmds = _relink_commands(links, saved)
     styled = {norm_label(x) for x in (styled_labels or ())}
     plain = {k: v for k, v in (texts or {}).items() if norm_label(k) not in styled}
     text_cmds: List[tuple] = _text_commands(labels, mapping, got0, plain, warnings) if plain else []
@@ -1484,18 +1566,25 @@ def analyze(idml_path, images: Iterable = (), mode: str = "page", fill_threshold
     if gaps:
         try:
             src = pdf_clean if pdf and pdf_clean.exists() else gap_pdf
-            pdf_lines = _pdf_text_lines(src) if src.exists() else None
+            import copyfit  # import tardío: copyfit importa este módulo
+            # con las palabras de cada línea (copyfit.pdf_lines_words): hacen falta para alinear líneas y párrafos (viudas, huérfanas)
+            pdf_lines = (copyfit.pdf_lines_words(src) or _pdf_text_lines(src)) if src.exists() else None
             if pdf_lines is not None:
                 all_pos = list(range(len(sp_pages)))
                 pdf_pages = all_pos if (pdf and src == pdf_clean) or want_pages is None else list(want_pages)
                 sf = {d: stories[d]["frames"] for _, _, d in targets}
                 cols_all: List[dict] = []
                 found = column_gaps(pdf_lines, pdf_pages, sf, frame_items, sp_pages, cols_out=cols_all)
-                import copyfit  # import tardío: copyfit importa este módulo
                 for fr in frames:
                     fr["gaps"] = found.get(fr["storyId"], [])
                     fr["gapPages"] = pdf_pages  # páginas analizadas: los huecos de otras páginas no se tocan
                     fr["emptyLast"] = _empty_last(fr, cols_all, frame_items, sp_pages, set(pdf_pages), copyfit)
+                    # Caracteres por línea y relleno de la última línea del render: el frontend calcula con ellos cuántas
+                    # palabras faltan o sobran para cuadrar las columnas (utils/copyfit.balanceHint)
+                    sm = _story_measure(fr, cols_all, frame_items, sp_pages, set(pdf_pages), copyfit)
+                    fr["cpl"] = sm["cpl"] if sm else None
+                    fr["lastFill"] = sm["lastFill"] if sm else None
+                    fr["breaks"] = _story_breaks(fr, cols_all, frame_items, sp_pages, set(pdf_pages), copyfit)
         except Exception as e:  # noqa: BLE001
             logger.warning("No se pudieron calcular los huecos de columna: %s", e)
         finally:

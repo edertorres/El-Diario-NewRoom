@@ -1,10 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ChevronDown, Sparkles, X } from 'lucide-react';
 import type { AiConfig } from '../services/gemini';
-import { CountStatus, fromDisplayText, gapLabel } from '../utils/pageEditor';
+import { CountStatus, breakLabel, breakTitle, fromDisplayText, gapLabel } from '../utils/pageEditor';
+import type { FrameBreak } from '../types';
 import { handleLineBreakKey } from '../utils/domText';
 import type { OversetView } from '../utils/overset';
 import type { IntertitleRule } from '../utils/textMarkup';
+import type { BalanceHint } from '../utils/copyfit';
 import { OversetTextarea } from './OversetTextarea';
 import { AiAdjust, FitBox, FitState, MarkupButtons, MarkupNotes, Meter, OversetNote } from './FrameControls';
 
@@ -27,8 +29,14 @@ interface GalleyProps {
     aiConfig?: AiConfig;
     intertitleRule?: IntertitleRule | null;
     gaps?: Array<{ column: number; lines: number; frameId: number }>;
+    /** Viudas, huérfanas y sílabas sueltas del último render (solo notas de cuerpo). */
+    breaks?: FrameBreak[];
+    /** El texto cambió desde ese render: las líneas sueltas son aproximadas (≈). */
+    breaksApprox?: boolean;
     /** "Ajustar" (tracking por párrafo): solo en historias de cuerpo. */
     fit?: FitState;
+    /** Pocas palabras para cuadrar las columnas (junto al contador). */
+    balanceHint?: BalanceHint | null;
     style?: React.CSSProperties;
     className?: string;
 }
@@ -39,7 +47,7 @@ interface GalleyProps {
  */
 export const GalleyEditor: React.FC<GalleyProps> = ({
     label, options, onSelectLabel, onClose, text, onTextChange, placeholder, forcedBreak, status, overset, fillThreshold, aiConfig,
-    intertitleRule = null, gaps, fit, style, className = '',
+    intertitleRule = null, gaps, breaks, breaksApprox = false, fit, balanceHint, style, className = '',
 }) => {
     const taRef = useRef<HTMLTextAreaElement>(null);
     const rootRef = useRef<HTMLElement>(null);
@@ -83,7 +91,7 @@ export const GalleyEditor: React.FC<GalleyProps> = ({
                 </div>
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
                     {fit && <FitBox fit={fit} inline />}
-                    <div className="min-w-0"><Meter status={status} threshold={fillThreshold} compact /></div>
+                    <div className="min-w-0"><Meter status={status} threshold={fillThreshold} compact hint={balanceHint} /></div>
                 </div>
             </header>
 
@@ -109,6 +117,7 @@ export const GalleyEditor: React.FC<GalleyProps> = ({
 
             <div className="shrink-0 max-h-[42%] overflow-y-auto px-4 py-2 space-y-2">
                 <div className="max-w-[70ch] mx-auto space-y-2">
+                    {fit?.proposal}
                     {overset && <OversetNote overset={overset} />}
                     <p className="text-[11px] text-gray-500" data-testid="linebreak-hint">
                         {forcedBreak
@@ -121,6 +130,12 @@ export const GalleyEditor: React.FC<GalleyProps> = ({
                         <div className="rounded-lg border border-amber-300 bg-amber-50 p-2 space-y-0.5" data-testid="panel-gaps" role="note">
                             {gaps.map(g => <p key={`${g.frameId}:${g.column}`} className="text-xs font-bold text-amber-900">{gapLabel(g)}</p>)}
                             <p className="text-[11px] text-amber-800">Las reglas de separación del estilo (conservar con siguiente, líneas juntas...) dejan espacio sin usar al pie de la columna mientras el texto sigue en la siguiente.</p>
+                        </div>
+                    )}
+                    {breaks && breaks.length > 0 && text.trim() !== '' && (
+                        <div className="rounded-lg border border-amber-300 bg-amber-50 p-2 space-y-0.5" data-testid="panel-breaks" role="note">
+                            {breaks.map(b => <p key={`${b.kind}:${b.column}:${b.text}`} className="text-xs font-bold text-amber-900" title={breakTitle(b)}>{breakLabel(b, breaksApprox)}</p>)}
+                            <p className="text-[11px] text-amber-800">Línea suelta de un párrafo (viuda, huérfana o sílaba al final). «Ajustar» intenta resolverla con tracking sin dejar huecos nuevos.</p>
                         </div>
                     )}
                     {aiOpen && <AiAdjust key={label} label={label} text={text} status={status} fillThreshold={fillThreshold} aiConfig={aiConfig} onApply={onTextChange} />}

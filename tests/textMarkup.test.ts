@@ -1,7 +1,7 @@
 // Pruebas de la sintaxis de marcado (negrita, intertítulos, escape, automáticos, runts). Ejecutar: npx tsx tests/textMarkup.test.ts
 import assert from 'node:assert/strict';
 import {
-  splitBold, findUnpairedBold, unpairedBoldInText, parseMarkup, visibleText, detectAutoIntertitles, detectIntertitleRule, matchesIntertitleRule, avoidRunt, isRuntBodyStory, NBSP,
+  splitBold, findUnpairedBold, unpairedBoldInText, parseMarkup, visibleText, detectAutoIntertitles, detectIntertitleRule, matchesIntertitleRule, avoidRunt, protectLastWord, isRuntBodyStory, NBSP,
   toggleBold, toggleIntertitleLine, toggleNotIntertitleLine, toggleNotIntertitleAtLine, splitRuns, trimRuns, runsText,
 } from '../utils/textMarkup.ts';
 import { countText, editableText } from '../utils/pageEditor.ts';
@@ -121,6 +121,28 @@ assert.equal(countText('=x', true).chars, 2); // en leyenda "=" es texto
   const r2 = avoidRunt([{ text: 'a b c d ', bold: false }, { text: 'e fin', bold: true }]);
   assert.deepEqual(r2, [{ text: 'a b c d ', bold: false }, { text: 'e' + NBSP + 'fin', bold: true }]);
 }
+// --- última palabra sin cortes (NoBreak) ---
+{
+  const p = (runs: Array<{ text: string; bold: boolean }>) => protectLastWord(runs);
+  assert.deepEqual(p([{ text: 'Uno dos tres pintoresco.', bold: false }]), [{ text: 'Uno dos tres ', bold: false }, { text: 'pintoresco.', bold: false, noBreak: true }]);
+  assert.deepEqual(p([{ text: 'Uno dos pintoresco.  ', bold: false }]).map(r => r.text), ['Uno dos ', 'pintoresco.  '], 'los espacios finales van con la palabra');
+  // con el runt evitado: "en\u00A0casa." -> la última palabra es "casa." (el NBSP no es separador de \S)
+  const glued = avoidRunt([{ text: 'a b c d e de casa.', bold: false }]);
+  assert.deepEqual(p(glued).map(r => [r.text, !!r.noBreak]), [[`a b c d e de${NBSP}casa.`, false]], 'última palabra corta: no se marca');
+  const glued2 = avoidRunt([{ text: 'a b c d e de casita.', bold: false }]);
+  assert.deepEqual(p(glued2).map(r => [r.text, !!r.noBreak]), [[`a b c d e de${NBSP}`, false], ['casita.', true]]);
+  assert.deepEqual(p([{ text: 'Uno dos tres', bold: false }]), [{ text: 'Uno dos tres', bold: false }], 'palabra corta (<6): no se hifena, no se marca');
+  assert.deepEqual(p([{ text: 'Uno dos casitas', bold: false }]).map(r => !!r.noBreak), [false, true], '6+ caracteres: se marca');
+  assert.deepEqual(p([{ text: 'pintoresco.', bold: false }]), [{ text: 'pintoresco.', bold: false }], 'una sola palabra: no se marca');
+  assert.deepEqual(p([{ text: '', bold: false }]), [{ text: '', bold: false }]);
+  // negrita: solo se parte el tramo que contiene el inicio de la palabra; el resto del tramo conserva la negrita
+  assert.deepEqual(p([{ text: 'uno dos ', bold: false }, { text: 'tres cuatros', bold: true }]),
+    [{ text: 'uno dos ', bold: false }, { text: 'tres ', bold: true }, { text: 'cuatros', bold: true, noBreak: true }]);
+  assert.deepEqual(p([{ text: 'uno dos pinto', bold: false }, { text: 'resco.', bold: true }]).map(r => [r.text, r.bold, !!r.noBreak]),
+    [['uno dos ', false, false], ['pinto', false, true], ['resco.', true, true]], 'palabra a caballo entre dos tramos: ambos NoBreak');
+  assert.equal(plainOf(p([{ text: 'uno dos tres pintoresco.', bold: false }])), 'uno dos tres pintoresco.', 'el texto no cambia');
+}
+function plainOf(runs: Array<{ text: string }>) { return runs.map(r => r.text).join(''); }
 assert.equal(isRuntBodyStory('TEXTO1', 'ParagraphStyle/TEXTOGENERAL'), true);
 assert.equal(isRuntBodyStory('TENGALO EN CUENTA', 'ParagraphStyle/TENGALO EN CUENTA'), true);
 assert.equal(isRuntBodyStory('TITULO1', 'ParagraphStyle/TITULO1'), false);

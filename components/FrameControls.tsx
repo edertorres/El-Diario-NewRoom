@@ -6,6 +6,7 @@ import {
     CountState, CountStatus, PpiLevel, buildAdjustPrompt, cleanAiText, insertCredit, isLeyendaLabel, planAdjust, validateProposal, toDisplayText, fromDisplayText, type TextEdit,
 } from '../utils/pageEditor';
 import { oversetTitle, type OversetView } from '../utils/overset';
+import type { BalanceHint } from '../utils/copyfit';
 import { detectAutoIntertitles, unpairedBoldInText, type IntertitleRule, toggleBold, toggleIntertitleLine, toggleNotIntertitleLine, toggleNotIntertitleAtLine } from '../utils/textMarkup';
 
 const fmt = (n: number) => n.toLocaleString('es-CO');
@@ -18,10 +19,18 @@ export interface FitState {
     busy: boolean;
     /** Hay un ajuste vigente para el texto actual. */
     hasFit: boolean;
+    /** Ajuste obsoleto aplicado como aproximación ("≈ ajuste anterior"): el texto cambió desde Ajustar. */
+    approx?: boolean;
+    /** El reajuste automático en segundo plano está activado. */
+    auto?: boolean;
     canRun: boolean;
     /** Resultado de la última pulsación y si fue bueno (verde) o no (ámbar). */
     message?: string;
     ok?: boolean;
+    /** Propuesta del escalón siguiente (intertítulo / IA), ya pintada, para el panel inferior de la galera. */
+    proposal?: React.ReactNode;
+    /** Resumen de una línea de esa propuesta (junto al botón). */
+    proposalSummary?: string;
     onFit: () => void;
     onUndo: () => void;
 }
@@ -134,7 +143,13 @@ export const OversetNote: React.FC<{ overset: OversetView }> = ({ overset }) => 
     </div>
 );
 
-export const Meter: React.FC<{ status: CountStatus; threshold: number; compact?: boolean; dense?: boolean }> = ({ status: st, threshold, compact, dense }) => {
+/** Aviso de pocas palabras para cuadrar las columnas (ámbar: faltan; rojo: sobran), con el cálculo en el tooltip. */
+export const BalanceBadge: React.FC<{ hint: BalanceHint; className?: string }> = ({ hint, className = '' }) => (
+    <span data-testid="balance-hint" data-balance-kind={hint.kind} title={hint.title}
+        className={`px-1.5 py-0.5 rounded font-bold whitespace-nowrap ${hint.kind === 'short' ? 'bg-amber-300 text-gray-900' : 'bg-red-700 text-white'} ${hint.approx ? 'italic opacity-90' : ''} ${className}`}>{hint.label}</span>
+);
+
+export const Meter: React.FC<{ status: CountStatus; threshold: number; compact?: boolean; dense?: boolean; hint?: BalanceHint | null }> = ({ status: st, threshold, compact, dense, hint }) => {
     const pct = st.fillPct != null ? Math.min(100, st.fillPct) : 0;
     const msg = st.state === 'over'
         ? (st.overChars > 0 ? `sobran ${fmt(st.overChars)} car` : `sobran ${fmt(st.overWords)} pal`)
@@ -147,6 +162,7 @@ export const Meter: React.FC<{ status: CountStatus; threshold: number; compact?:
             <span className="flex items-center gap-1.5 text-[11px] font-bold text-gray-600 whitespace-nowrap" data-testid="meter" title={`${fmt(st.words)} pal${st.capacityWords != null ? ` / ${fmt(st.capacityWords)}` : ''}`}>
                 <span>{st.estimated && '≈ '}{fmt(st.chars)}{st.capacityChars != null ? `/${fmt(st.capacityChars)}` : ''} car · {fmt(st.words)}{st.capacityWords != null ? `/${fmt(st.capacityWords)}` : ''} pal</span>
                 <span className={st.state === 'over' ? 'text-red-600' : st.state === 'short' ? 'text-amber-600' : st.state === 'fit' ? 'text-green-700' : 'text-gray-400'}>{msg}</span>
+                {hint && <BalanceBadge hint={hint} className="text-[11px]" />}
             </span>
         );
     }
@@ -163,6 +179,7 @@ export const Meter: React.FC<{ status: CountStatus; threshold: number; compact?:
                 <span>{fmt(st.chars)}{st.capacityChars != null ? ` / ${fmt(st.capacityChars)}` : ''} car</span>
                 <span>{fmt(st.words)}{st.capacityWords != null ? ` / ${fmt(st.capacityWords)}` : ''} pal</span>
                 <span className={st.state === 'over' ? 'text-red-600' : st.state === 'short' ? 'text-amber-600' : st.state === 'fit' ? 'text-green-700' : 'text-gray-400'}>{msg}</span>
+                {hint && <BalanceBadge hint={hint} className="text-xs" />}
             </div>
         </div>
     );
@@ -175,19 +192,25 @@ export const FitBox: React.FC<{ fit: FitState; inline?: boolean }> = ({ fit, inl
         <div className="flex flex-wrap items-center gap-2">
             <button type="button" onClick={fit.onFit} disabled={fit.busy || !fit.canRun} data-testid="fit-run"
                 className="px-3 py-2 rounded-lg text-xs font-bold flex items-center gap-1.5 bg-gray-800 text-white hover:bg-gray-900 disabled:opacity-40 transition-all active:scale-95"
-                title="Microajusta el tracking (±0,01 em como máximo, sin IA y sin cambiar el texto ni el cuerpo) de los párrafos que haga falta para quitar huecos al pie de columna y reducir el texto sobrante">
+                title="Ajusta sin cambiar el texto ni el cuerpo de letra: primero tracking uniforme en toda la nota (±0,01 em) y retoque por párrafo, luego escala horizontal 98-102 % y reglas de líneas juntas más laxas donde hay un hueco. Si aún falta o sobra texto propone un intertítulo y, después, cambios con IA">
                 {fit.busy ? <Loader2 size={14} className="animate-spin" /> : <AlignJustify size={14} />} Ajustar
             </button>
-            {fit.hasFit && (
+            {(fit.hasFit || fit.approx) && (
                 <button type="button" onClick={fit.onUndo} disabled={fit.busy} data-testid="fit-undo"
                     className="px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1 bg-white border border-gray-300 text-gray-700 hover:bg-gray-50 disabled:opacity-40">
                     <Undo2 size={13} /> Deshacer ajuste
                 </button>
             )}
         </div>
-        {fit.busy && <p className="text-xs text-gray-700 font-bold flex items-center gap-1.5" role="status"><Loader2 size={12} className="animate-spin" /> Probando microajustes de tracking…</p>}
+        {fit.busy && <p className="text-xs text-gray-700 font-bold flex items-center gap-1.5" role="status"><Loader2 size={12} className="animate-spin" /> Probando tracking, escala y líneas juntas…</p>}
         {!fit.busy && fit.message && (
             <p className={`text-xs font-bold ${fit.ok ? 'text-green-700' : 'text-amber-800'}`} role="status" data-testid="fit-message">{fit.message}</p>
+        )}
+        {!fit.busy && fit.proposalSummary && <p className="text-xs font-black text-indigo-800" data-testid="fit-next-step">{fit.proposalSummary}</p>}
+        {!fit.hasFit && fit.approx && (
+            <p className="text-xs font-bold text-amber-800" role="status" data-testid="fit-approx-note">
+                {fit.busy ? '≈ ajuste anterior: reajustando…' : `≈ ajuste anterior: el texto cambió desde Ajustar${fit.auto ? '; se reajusta solo en unos segundos.' : '; pulsa Ajustar para recalcularlo.'}`}
+            </p>
         )}
         {!fit.busy && !fit.message && fit.hasFit && <p className="text-xs font-bold text-green-700" role="status">Ajuste aplicado al texto actual.</p>}
     </div>

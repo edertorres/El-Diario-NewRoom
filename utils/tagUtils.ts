@@ -66,13 +66,26 @@ export const parseBatchText = (batchText: string): Record<string, string> => {
   const tagRegex = /##([^\n]+)\n([\s\S]*?)(?=\n##|$)/g;
   let match;
   
-  while ((match = tagRegex.exec(batchText)) !== null) {
+  // CRLF (Monaco/Windows) -> LF; con una etiqueta repetida vale el PRIMER bloque (el que edita `upsertBatchBlock`)
+  const text = (batchText ?? '').replace(/\r\n?/g, '\n');
+  while ((match = tagRegex.exec(text)) !== null) {
     const label = normalizeTag(match[1]);
     const content = match[2].trim();
-    if (label) {
+    if (label && !(label in parsed)) {
       parsed[label] = content;
     }
   }
   
   return parsed;
+};
+
+/** Etiquetas `##ETIQUETA` repetidas en el texto de inyección (solo cuenta el primer bloque de cada una). */
+export const duplicateBatchLabels = (batchText: string): string[] => {
+  const seen = new Set<string>(), dup = new Set<string>();
+  for (const m of (batchText ?? '').replace(/\r\n?/g, '\n').matchAll(/(?:^|\n)##([^\n]+)/g)) {
+    const k = normalizeTag(m[1]);
+    if (!k) continue;
+    if (seen.has(k)) dup.add(k); else seen.add(k);
+  }
+  return [...dup];
 };

@@ -1,8 +1,11 @@
 import { getImageInfo, boundsOfAnchors, computeFillProportionally, ImageInfo } from '../utils/imageFit';
 import { applyFolio, readFolio, isFolioStoryXml, FolioValues } from '../utils/folio';
-import { parseMarkup, detectIntertitleRule, matchesIntertitleRule, styleLastName, avoidRunt, isRuntBodyStory, splitRuns, trimRuns, runsText, type Run } from '../utils/textMarkup';
+import { parseMarkup, detectIntertitleRule, matchesIntertitleRule, styleLastName, avoidRunt, protectLastWord, isRuntBodyStory, splitRuns, trimRuns, runsText, type Run } from '../utils/textMarkup';
 import { getAvoidRunts } from '../utils/typography';
-import { applyTrackingToXml, fitMatches, type StoryFit } from '../utils/copyfit';
+import { unwrapEmptyFrames, isEmptyText } from '../utils/textWrap';
+import { applyFitToXml, fitMatches, type StoryFit } from '../utils/copyfit';
+import { adaptStaleFit } from '../utils/staleFit';
+import { loadFits, saveFits, templateId } from '../utils/fitStore';
 import { IDMLSpread, IDMLStory, TextFrame, ImageFrame, IDMLParagraph, IDMLCharacterRange, IDMLPage, GenericFrame } from '../types';
 
 const parser = typeof DOMParser !== 'undefined' ? new DOMParser() : null;
@@ -22,6 +25,10 @@ const normalizeTag = (tag: string | null | undefined): string => {
   // Eliminar espacios al inicio y final, eliminar todos los espacios internos, convertir a mayúsculas
   return tag.trim().replace(/\s+/g, '').toUpperCase();
 };
+
+/** Nombre con que el IDML enlaza la foto de una etiqueta (`file:NOMBRE.ext`); el mismo que usan `bulkUpdateImages` y `generatePreviewBlob`. */
+export const imageLinkName = (tag: string, file: { name: string }): string =>
+  `${tag.trim().replace(/[^a-zA-Z0-9_]/g, '_').toUpperCase()}.${file.name.includes('.') ? file.name.split('.').pop() : 'jpg'}`;
 
 export class IDMLEngine {
   private zip: any = null;
@@ -117,7 +124,9 @@ export class IDMLEngine {
       this.stories.clear();
       this.spreads.clear();
       this.styles = {};
-      this.fits = {}; // los ajustes de "Ajustar" son de la plantilla anterior
+      // los ajustes de "Ajustar" son de cada plantilla: se restauran los guardados para esta (mismo nombre y tamaño)
+      this.fitsKey = templateId(file.name, buffer.byteLength);
+      this.fits = loadFits(this.fitsKey);
       this.fonts = [];
       this.swatches = [];
 
@@ -892,6 +901,7 @@ export class IDMLEngine {
       content.textContent = r.text;
       range.appendChild(content);
       if (r.bold) this.applyBold(range, pRange);
+      if (r.noBreak) range.setAttribute("NoBreak", "true");
       if (i === list.length - 1) range.appendChild(doc.createElement("Br"));
       return range;
     });
@@ -1017,14 +1027,18 @@ export class IDMLEngine {
 
   /** Ajustes de "Ajustar" por etiqueta normalizada; valen solo mientras el texto de la historia sea aquel para el que se calcularon. */
   private fits: Record<string, StoryFit> = {};
-  setCopyfits(fits: Record<string, StoryFit>): void { this.fits = { ...fits }; }
+  private fitsKey = '';
+  setCopyfits(fits: Record<string, StoryFit>): void { this.fits = { ...fits }; saveFits(this.fitsKey, this.fits); }
   getCopyfits(): Record<string, StoryFit> { return { ...this.fits }; }
 
   /** XML de la historia con el texto dado y, si hay un ajuste de tracking vigente para ese texto, con él aplicado. */
   private getUpdatedStoryXml(story: IDMLStory, newText: string, withFit = true): string {
     const xml = this.buildStoryXml(story, newText);
     const fit = withFit ? this.fits[normalizeTag(story.scriptLabel)] : undefined;
-    return fitMatches(fit, newText) ? applyTrackingToXml(xml, fit.tracking) : xml;
+    if (!fit) return xml;
+    if (fitMatches(fit, newText)) return applyFitToXml(xml, fit);
+    // el ajuste es de un texto anterior: se aplica como punto de partida (uniforme + escala; retoques solo en los párrafos sin cambios)
+    return newText.trim() === '' ? xml : applyFitToXml(xml, adaptStaleFit(fit, xml));
   }
 
   private buildStoryXml(story: IDMLStory, newText: string): string {
@@ -1279,7 +1293,7 @@ export class IDMLEngine {
         }
         storyNode.appendChild(pRange);
       } else {
-        const runs = runtsOn ? avoidRunt(para.runs) : para.runs;
+        const runs = runtsOn ? protectLastWord(avoidRunt(para.runs)) : para.runs;
         const pRange = this.createParagraphRange(doc, runs, bulletTemplate, basePTemplate, firstCharTemplate);
         // Línea que cumple el GREP pero NO es intertítulo (escapada con "\\"): se anula localmente el formato del GREP
         if (rule && para.escaped && !bulletTemplate && basePTemplate) {
@@ -1448,6 +1462,7 @@ export class IDMLEngine {
     for (const story of currentStories) {
       updatesMap.set(normalizeId(story.id), story);
     }
+    const emptyStories = new Set<string>();   // historias etiquetadas que quedan sin texto: sus marcos pierden el ceñido (ver utils/textWrap)
     for (const originalStory of Array.from(this.stories.values())) {
       if (!originalStory.scriptLabel) continue;
       const update = updatesMap.get(normalizeId(originalStory.id));
@@ -1459,6 +1474,7 @@ export class IDMLEngine {
       const newContent = (update && update.isModified) ? (update.content || "") : "";
       const updatedXml = this.getUpdatedStoryXml(originalStory, newContent);
       this.zip.file(originalStory.name, updatedXml);
+      if (isEmptyText(newContent)) emptyStories.add(normalizeId(originalStory.id));
     }
     if (this.automaticRelink.enabled) {
       const destFolder = this.automaticRelink.destinationFolder || ".";
@@ -1483,6 +1499,13 @@ export class IDMLEngine {
           this.zip.file(spread.id, newXml);
         }
       }
+    }
+    // Siempre desde el original del spread (un marco que se rellena después recupera su ceñido)
+    for (const spread of this.spreads.values()) {
+      if (emptyStories.size === 0 && !spread.wrapStripped) continue;
+      const patched = unwrapEmptyFrames(spread.originalXml, emptyStories);
+      if (patched !== spread.originalXml || spread.wrapStripped) this.zip.file(spread.id, patched);
+      spread.wrapStripped = patched !== spread.originalXml;
     }
     const blob: Blob = await this.zip.generateAsync({ type: "blob" });
     if (!this.folio) return blob;

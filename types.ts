@@ -81,6 +81,8 @@ export interface IDMLSpread {
   height?: number;
   type?: 'spread' | 'master';
   originalXml: string;
+  /** El último IDML generado le quitó el ceñido a marcos vacíos (utils/textWrap): el siguiente restaura el original si ya no lo están. */
+  wrapStripped?: boolean;
 }
 
 export enum AppMode {
@@ -173,6 +175,21 @@ export interface FrameAnalysis {
   gapPages?: number[];
   /** Líneas libres al pie de la última columna de la historia (el texto cabe pero no llega al pie); null si no se midió. */
   emptyLast?: number | null;
+  /** Caracteres por línea y relleno (0-1) de la última línea del último render (para calcular palabras para cuadrar). */
+  cpl?: number | null;
+  lastFill?: number | null;
+  /** Viudas, huérfanas y sílabas sueltas del último render (solo notas de cuerpo); null/ausente si no se midió. */
+  breaks?: FrameBreak[] | null;
+}
+
+/** Línea suelta de una nota de cuerpo, medida por el backend con el PDF del render. */
+export interface FrameBreak {
+  /** widow: última línea de un párrafo sola arriba de una columna; orphan: primera línea sola al pie; syllable: última línea de ≤3 caracteres o resto tras guion. */
+  kind: 'widow' | 'orphan' | 'syllable';
+  /** Columna (1-based) de la historia donde está la línea suelta. */
+  column: number;
+  /** Texto de esa línea. */
+  text: string;
 }
 
 export interface FrameGap {

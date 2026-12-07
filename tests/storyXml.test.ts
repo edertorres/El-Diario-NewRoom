@@ -114,6 +114,16 @@ const main = async () => {
     assert.ok(on.includes('en\u00A0casa.'), 'runt: NBSP entre las dos últimas palabras');
     const off = mk(`${big}\nUna frase de cuerpo bastante más larga que termina en casa.\n${big}`, false);
     assert.ok(!off.includes('\u00A0'));
+    // última palabra del párrafo con NoBreak (solo con «evitar viudas» activo y solo en cuerpo)
+    const nb = (x: string) => (x.match(/<CharacterStyleRange[^>]*NoBreak="true"[^>]*>(?:(?!<\/CharacterStyleRange>)[\s\S])*?<Content>([^<]*)<\/Content>/g) || []).map(m => /<Content>([^<]*)<\/Content>/.exec(m)![1]);
+    const withNb = mk(`${big}\nUna frase de cuerpo bastante más larga que termina en pintoresco.\n${big}`, true);
+    assert.deepEqual(nb(withNb), ['absoluto.', 'pintoresco.', 'absoluto.'], 'la última palabra de cada párrafo de cuerpo, en su propio tramo con NoBreak');
+    const withGlue = mk(`${big}\nUna frase de cuerpo bastante más larga que termina en casita.\n${big}`, true);
+    assert.ok(withGlue.includes('en\u00A0') && nb(withGlue).includes('casita.'), 'el NBSP del runt sigue y la última palabra lleva NoBreak');
+    assert.deepEqual(nb(off), [], 'sin «evitar viudas»: sin NoBreak');
+    assert.deepEqual(nb(mk(`${big}\n=Petro y la reforma agraria\n${big}`, true)), ['absoluto.', 'absoluto.'], 'los intertítulos no llevan NoBreak');
+    assert.deepEqual(nb(mk(`${big} con **negrita finalizada**`, true)), ['finalizada'], 'negrita: solo la palabra final, sigue en negrita');
+    assert.ok(/FontStyle="Bold"[^>]*NoBreak="true"|NoBreak="true"[^>]*FontStyle="Bold"/.test(mk(`${big} con **negrita finalizada**`, true)));
     // los intertítulos y títulos no llevan NBSP
     assert.ok(!mk(`${big}\n=Petro y la reforma agraria\n${big}`, true).includes('reforma\u00A0agraria'));
     // el texto (sin NBSP) cuenta igual
@@ -131,7 +141,7 @@ const main = async () => {
       assert.match(of('Frase corta'), /Capitalization="Normal"/);
       assert.match(of('Frase corta'), /<Leading type="(unit|enumeration)">[^<]+<\/Leading>/);
       assert.match(of('Frase corta'), /<AppliedFont type="string">[^<]+<\/AppliedFont>/);
-      assert.ok(!/FontStyle=/.test(of(big).split('<Content>')[0]), 'los párrafos largos no se tocan');
+      assert.ok(!/FontStyle=/.test(csrs.find(c => c.includes('>Un párrafo largo'))!.split('<Content>')[0]), 'los párrafos largos no se tocan');
       // con negrita, la negrita manda sobre la neutralización
       const b = engine.buildStoryXmls({ TEXTO1: `${big}\n\\Solo **clave**\n${big}` })[t1.name];
       assert.match(b.split('<CharacterStyleRange').find(c => c.includes('>clave<'))!, /FontStyle="Bold"/);

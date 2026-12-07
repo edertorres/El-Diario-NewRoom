@@ -427,13 +427,15 @@ async def copyfit_stories(
     stories: str = Form(...),
     targets: Optional[str] = Form(None),
     max_delta: Optional[int] = Form(None),
+    recipe: Optional[str] = Form(None),
 ):
     """Ajustar: microajuste de tracking por párrafo (sin IA) para quitar huecos al pie de columna y reducir sobrantes.
 
     `job_id`: un análisis previo (/analyze o /preview-texts) del mismo documento. `stories` (JSON {ruta: xml}) como en
     /preview-texts, SIN ajustes de tracking previos. `targets` (JSON, lista de rutas de `stories`; por defecto todas las
     de varias columnas). `max_delta`: ± milésimas de em respecto al tracking efectivo (por defecto la etiqueta de documento
-    CUADRAR_TRACKING de la plantilla, o 10; tope 20). Devuelve por historia {tracking: {índice de ParagraphStyleRange:
+    CUADRAR_TRACKING de la plantilla, o 10; tope 20). `recipe` (JSON {uniform, scale}): no busca, solo mide cada historia con esa
+    receta de tipografía (para comparar variantes del texto en igualdad de condiciones). Devuelve por historia {tracking: {índice de ParagraphStyleRange:
     valor absoluto}, before, after, applied, status, message}; si no mejora, `applied=false` y no hay que cambiar nada.
     """
     if not re.fullmatch(r"[0-9a-f]{32}", job_id):
@@ -449,6 +451,12 @@ async def copyfit_stories(
         raise HTTPException(status_code=422, detail="targets debe ser una lista de rutas presentes en stories")
     if max_delta is not None and max_delta < 0:
         raise HTTPException(status_code=422, detail="max_delta no válido")
+    try:
+        recipe_d = json.loads(recipe) if recipe else None
+    except ValueError:
+        raise HTTPException(status_code=422, detail="recipe debe ser JSON")
+    if recipe_d is not None and not isinstance(recipe_d, dict):
+        raise HTTPException(status_code=422, detail="recipe debe ser un objeto {uniform, scale}")
     with _jobs_lock:
         job = _jobs.get(job_id)
         if job:
@@ -468,7 +476,7 @@ async def copyfit_stories(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=f"stories no válido: {exc}")
         async with _analyze_sem:
-            return await asyncio.to_thread(copyfit.run, idml_path, state, story_xml, tlist, max_delta, 3, work_root)
+            return await asyncio.to_thread(copyfit.run, idml_path, state, story_xml, tlist, max_delta, 3, work_root, recipe_d)
     except HTTPException:
         raise
     except designcraft_engine.DesignCraftError as exc:
@@ -510,8 +518,12 @@ async def convert_designcraft(file: UploadFile = File(...)):
 
 
 @app.post("/convert-idml")
-async def convert_idml(file: UploadFile = File(...)):
-    """Convierte un IDML en .designcraft conservando las etiquetas de script. Avisos en el header X-Convert-Warnings (JSON)."""
+async def convert_idml(file: UploadFile = File(...), images: List[UploadFile] = File(default=[])):
+    """Convierte un IDML en .designcraft conservando las etiquetas de script. Avisos en el header X-Convert-Warnings (JSON).
+
+    `images` (opcional): las fotos que el IDML enlaza por nombre relativo (`file:NOMBRE.jpg`, la carpeta del propio IDML). Se
+    reenlazan en el documento (aunque el IDML traiga una miniatura incrustada) y el .designcraft las vincula por nombre
+    relativo a su propia carpeta (con una miniatura incrustada); sin ellas el marco quedaría con la miniatura de la plantilla."""
     name = _safe_filename(file.filename)
     if not name.lower().endswith(".idml"):
         raise HTTPException(status_code=422, detail="El archivo debe tener extensión .idml")
@@ -519,9 +531,16 @@ async def convert_idml(file: UploadFile = File(...)):
     try:
         src = tmp_dir / "input.idml"
         src.write_bytes(await file.read())
+        saved = []
+        for img in images:
+            # junto al .designcraft de salida: así el vínculo queda relativo (`FOTO1.jpg`) a la carpeta donde se suben ambos
+            dest = tmp_dir / _safe_filename(img.filename)
+            if dest.name not in ("input.idml", "output.designcraft"):
+                dest.write_bytes(await img.read())
+                saved.append(dest)
         dst = tmp_dir / "output.designcraft"
         async with _analyze_sem:
-            warnings = await asyncio.to_thread(designcraft_engine.convert_idml_to_designcraft, src, dst)
+            warnings = await asyncio.to_thread(designcraft_engine.convert_idml_to_designcraft, src, dst, saved)
         return Response(
             content=dst.read_bytes(),
             media_type="application/octet-stream",

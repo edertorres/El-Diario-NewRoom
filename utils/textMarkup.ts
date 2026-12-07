@@ -27,7 +27,12 @@ export const ESCAPE_PREFIX = '\\';
 // --------------------------------------------------------------------------- //
 // Negrita
 // --------------------------------------------------------------------------- //
-export interface Run { text: string; bold: boolean }
+export interface Run {
+    text: string;
+    bold: boolean;
+    /** El tramo se escribe con `NoBreak="true"` (IDML): DesignCraft/InDesign no lo parten con guion (ver `protectLastWord`). */
+    noBreak?: boolean;
+}
 
 interface BoldScan {
     /** Parejas de `**` (posición del abridor y del cierre) con contenido no vacío. */
@@ -338,6 +343,34 @@ export const avoidRunt = (runs: Run[], o: RuntOptions = {}): Run[] => {
         const i = sepAt - start;
         return { ...r, text: r.text.slice(0, i) + NBSP + r.text.slice(i + 1) };
     });
+};
+
+/** Palabras de al menos este largo (con puntuación) llevan `NoBreak` al final del párrafo: solo las de 6 o más letras se hifenan (el defecto de InDesign es "más largas de 5"). */
+export const NOBREAK_MIN_CHARS = 6;
+
+/**
+ * Impide partir con guion la ÚLTIMA palabra del párrafo ("pintores-/co."): la deja sola en un tramo (`CharacterStyleRange`)
+ * con `NoBreak="true"`. Medido con DesignCraft: respeta `NoBreak` (la palabra pasa entera a la línea siguiente), mientras que
+ * `Hyphenation="false"` en el tramo y U+2060 (WORD JOINER) no tienen efecto. Los tramos (y la negrita) se conservan: solo se
+ * parte el tramo que contiene el inicio de la palabra. Sin palabra suficientemente larga (o párrafo de una sola palabra)
+ * devuelve los mismos tramos.
+ */
+export const protectLastWord = (runs: Run[]): Run[] => {
+    const full = plain(runs);
+    const m = /(\S+)\s*$/.exec(full);
+    if (!m || m.index === 0 || m[1].length < NOBREAK_MIN_CHARS || /^\s*$/.test(full.slice(0, m.index))) return runs;
+    const start = m.index;
+    const out: Run[] = [];
+    let acc = 0;
+    for (const r of runs) {
+        const a = acc, b = acc + r.text.length;
+        acc = b;
+        if (b <= start) { out.push(r); continue; }
+        if (a >= start) { out.push({ ...r, noBreak: true }); continue; }
+        out.push({ ...r, text: r.text.slice(0, start - a) });
+        out.push({ ...r, text: r.text.slice(start - a), noBreak: true });
+    }
+    return out;
 };
 
 // --------------------------------------------------------------------------- //

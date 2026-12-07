@@ -44,3 +44,76 @@ def test_rejects_non_zip(tmp_path):
     bad.write_bytes(b"nope")
     with pytest.raises(eng.DesignCraftError):
         eng.convert_idml_to_designcraft(bad, tmp_path / "o.designcraft")
+
+
+# ---------- exportación a Drive: IDML ajustado -> .designcraft ----------
+import re  # noqa: E402
+import shutil  # noqa: E402
+import zipfile  # noqa: E402
+
+import copyfit  # noqa: E402
+
+COPYFIT = FIX / "copyfit.idml"
+T1 = "Stories/Story_u10.xml"
+
+
+def _story_lines(path, label_ids=None):
+    """(líneas, caracteres sobrantes) de cada historia con texto, vía story.get, en el orden de document.inspect."""
+    res, _ = eng._run_cli(path, [("document.inspect", {})])
+    stories = [s for s in (res[0].get("stories") or []) if s.get("chars", s.get("length", 1))]
+    out = []
+    for s in stories:
+        r, _ = eng._run_cli(path, [("story.get", {"story": s["id"]})])
+        out.append((r[0].get("lines"), r[0].get("oversetChars")))
+    return out
+
+
+@pytest.mark.skipif(not (COPYFIT.exists() and Path(eng.DC_BIN).exists()), reason="designcraft-cli o fixture no disponibles")
+def test_fit_survives_conversion(tmp_path):
+    """Tracking, escala y keep del ajuste llegan al .designcraft: mismas líneas y sobrante que en el IDML."""
+    with zipfile.ZipFile(COPYFIT) as z:
+        xml = z.read(T1).decode()
+    n = len(re.findall(r"<ParagraphStyleRange\b", xml))
+    fitted = copyfit.apply_fit(xml, {i: -15 for i in range(n)}, {i: 98 for i in range(n)}, {0: (False, 1, 1)})
+    assert fitted != xml
+    idml = tmp_path / "fit.idml"
+    with zipfile.ZipFile(COPYFIT) as zi, zipfile.ZipFile(idml, "w", zipfile.ZIP_DEFLATED) as zo:
+        for it in zi.infolist():
+            zo.writestr(it, fitted.encode() if it.filename == T1 else zi.read(it.filename))
+    plain = tmp_path / "plain.idml"
+    shutil.copy(COPYFIT, plain)
+    dst, dst_plain = tmp_path / "fit.designcraft", tmp_path / "plain.designcraft"
+    eng.convert_idml_to_designcraft(idml, dst)
+    eng.convert_idml_to_designcraft(plain, dst_plain)
+    before, after = _story_lines(idml), _story_lines(dst)
+    assert before and before == after
+    # el ajuste cambia la composición respecto del IDML sin ajustar (no es un no-op) y el .designcraft la conserva
+    assert _story_lines(plain) == _story_lines(dst_plain)
+    assert after != _story_lines(dst_plain)
+
+
+@pytest.mark.skipif(not (FIX / "15.idml").exists() or not Path(eng.DC_BIN).exists(), reason="designcraft-cli o fixture no disponibles")
+def test_images_are_linked_relative_to_designcraft(tmp_path):
+    """Con las fotos junto al .designcraft de salida el vínculo queda relativo (`FOTO1.jpg`); sin ellas el marco queda sin foto."""
+    src = FIX / "15.idml"
+    rel = tmp_path / "rel.idml"
+    with zipfile.ZipFile(src) as zi, zipfile.ZipFile(rel, "w", zipfile.ZIP_DEFLATED) as zo:
+        for it in zi.infolist():
+            d = zi.read(it.filename)
+            if it.filename.startswith("Spreads/"):
+                d = re.sub(rb'LinkResourceURI="[^"]*/(FOTO\d\.jpg)"', rb'LinkResourceURI="file:\1"', d)
+            zo.writestr(it, d)
+    out = tmp_path / "out"
+    out.mkdir()
+    from PIL import Image
+    Image.new("RGB", (120, 80), (200, 30, 30)).save(out / "FOTO1.jpg")
+    eng.convert_idml_to_designcraft(rel, out / "o.designcraft", [out / "FOTO1.jpg"])
+    eng.convert_idml_to_designcraft(rel, tmp_path / "sin.designcraft")
+
+    def assets(p):
+        import json
+        return json.loads(zipfile.ZipFile(p).read("document.json"))["assets"]
+    con = {a["name"]: a for a in assets(out / "o.designcraft").values()}
+    sin = {a["name"]: a for a in assets(tmp_path / "sin.designcraft").values()}
+    assert con["FOTO1.jpg"].get("linkRelative") == "FOTO1.jpg" and con["FOTO1.jpg"]["pixels"] == [120, 80]
+    assert "linkRelative" not in sin["FOTO1.jpg"]

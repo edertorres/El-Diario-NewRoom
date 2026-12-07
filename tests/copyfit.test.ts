@@ -3,6 +3,7 @@
 // Ejecutar: npx tsx tests/copyfit.test.ts
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { fitParaMeta } from '../utils/staleFit.ts';
 import { JSDOM } from 'jsdom';
 import JSZip from 'jszip';
 import { applyTrackingToXml, describeFit, dominantParagraphStyle, fitMatches, hasFitParagraphs, isBodyStory, paragraphSpans, shouldShowFit, textHash } from '../utils/copyfit.ts';
@@ -80,6 +81,13 @@ assert.equal(describeFit({ path: 'x', status: 'short', applied: true, tracking: 
   assert.equal(shouldShowFit({ ...base, state: 'over', hasFit: true }), false, 'ya ajustado');
   assert.equal(shouldShowFit({ ...base, state: 'over', done: true }), false, 'ya se calculó para este texto');
   assert.equal(shouldShowFit({ ...base, state: 'over', done: true, busy: true }), true, 'mientras calcula conserva su estado de progreso');
+  // viudas, huérfanas y sílabas sueltas (breaks del render): el botón aparece aunque el texto cabe y no haya huecos
+  assert.equal(shouldShowFit({ ...base, hasBreaks: true }), true, 'línea suelta');
+  assert.equal(shouldShowFit({ ...base, hasBreaks: false }), false);
+  assert.equal(shouldShowFit({ ...base, hasBreaks: true, hasFit: true }), false, 'ya ajustado');
+  assert.equal(shouldShowFit({ ...base, hasBreaks: true, done: true }), false, 'ya se calculó para este texto');
+  assert.equal(shouldShowFit({ ...base, hasBreaks: true, eligible: false }), false, 'no es cuerpo');
+  assert.equal(shouldShowFit({ ...base, hasBreaks: true, state: 'empty' }), false, 'vacío');
 }
 
 // --- DraftStore: el ajuste se guarda junto al borrador y se descarta al cambiar el texto ---
@@ -92,12 +100,14 @@ assert.equal(describeFit({ path: 'x', status: 'short', applied: true, tracking: 
   store.set('TEXTO1', 'uno dos tres\n\n'); // solo saltos finales: sigue valiendo
   assert.ok(store.getFit('TEXTO1'));
   store.set('TEXTO1', 'uno dos tres cuatro');
-  assert.equal(store.getFit('TEXTO1'), null, 'el texto cambió: se descarta');
+  assert.equal(store.getFit('TEXTO1'), null, 'el texto cambió: ya no se aplica');
+  assert.deepEqual(Object.keys(store.fitsSnapshot()), ['TEXTO1'], 'queda obsoleto (se reajusta al exportar), no se borra en silencio');
+  assert.deepEqual(seen, ['TEXTO1'], 'se avisa del alta');
+  store.setFit('TEXTO1', null); // deshacer quita también el obsoleto
   assert.deepEqual(store.fitsSnapshot(), {});
-  assert.deepEqual(seen, ['TEXTO1', ''], 'se avisa del alta y del descarte');
   store.setFit('TEXTO1', null); // sin ajuste: no avisa
-  assert.equal(seen.length, 2);
-  // el ajuste inicial solo se acepta si corresponde al texto actual
+  assert.deepEqual(seen, ['TEXTO1', '']);
+  // el ajuste inicial solo se aplica si corresponde al texto actual (si no, queda obsoleto)
   const f = { hash: textHash('uno'), tracking: { 0: 5 } };
   assert.ok(new DraftStore({ A: 'uno' }, { A: f }).getFit('A'));
   assert.equal(new DraftStore({ A: 'otro' }, { A: f }).getFit('A'), null);
@@ -105,6 +115,8 @@ assert.equal(describeFit({ path: 'x', status: 'short', applied: true, tracking: 
 
 // --- motor: el tracking va en buildStoryXmls y en la exportación (generateBlob); cambiar el texto lo descarta ---
 const main = async () => {
+  const mem = new Map<string, string>(); // localStorage de prueba: los ajustes se guardan por plantilla
+  (globalThis as any).localStorage = { getItem: (k: string) => mem.get(k) ?? null, setItem: (k: string, v: string) => void mem.set(k, v), removeItem: (k: string) => void mem.delete(k) };
   const { IDMLEngine } = await import('../services/idmlEngine.ts');
   const buf = fs.readFileSync(new URL('../4.idml', import.meta.url));
   const file: any = { name: '4.idml', arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) };
@@ -136,10 +148,34 @@ const main = async () => {
   assert.deepEqual(Object.keys(engine.getCopyfits()), ['TEXTO1']);
   engine.setCopyfits({});
   assert.ok(!(await exported(text)).includes('Tracking="-25"'));
-  // cargar otra plantilla borra los ajustes
+  // escala horizontal y líneas juntas (escalón A completo): también van en el render y en el IDML exportado
+  engine.setCopyfits({ TEXTO1: { hash: textHash(text), tracking: { 1: -25 }, scale: { 1: 98 }, keep: { 1: [false, 1, 1] } } });
+  const full = await exported(text);
+  assert.match(full, /HorizontalScale="98"/);
+  assert.match(full, /KeepLinesTogether="false" KeepFirstLines="1" KeepLastLines="1"/);
+  assert.equal(engine.buildStoryXmls({ TEXTO1: text })[t1.name], full.replace(/^[\s\S]*?(?=<\?xml|<idPkg)/, '') || full, 'mismo XML en el render y en la exportación');
+  // con el texto cambiado el ajuste anterior se aplica como aproximación: la escala siempre; las líneas juntas (retoque por párrafo) no,
+  // porque este ajuste antiguo no trae hash por párrafo; y sin tracking uniforme tampoco se inventa tracking
+  const approx = await exported(text + ' más');
+  assert.match(approx, /HorizontalScale="98"/, 'cambiar el texto mantiene la escala del ajuste anterior (≈ ajuste anterior)');
+  assert.ok(!approx.includes('KeepLinesTogether="false"'), 'sin identidad por párrafo no se aplican las líneas juntas a texto nuevo');
+  assert.equal(engine.buildStoryXmls({ TEXTO1: text + ' más' })[t1.name], approx.replace(/^[\s\S]*?(?=<\?xml|<idPkg)/, '') || approx, 'render y exportación igual con ajuste obsoleto');
+  // ajuste con receta completa (uniforme + hash por párrafo): el uniforme llega a un párrafo nuevo; el retoque solo a los que no cambiaron
+  const baseXml = engine.buildStoryXmls({ TEXTO1: text }, { withFit: false })[t1.name];
+  engine.setCopyfits({ TEXTO1: { hash: textHash(text), tracking: { 0: -25, 1: -30, 2: -25 }, uniform: -10, ...fitParaMeta(baseXml, { base: { 0: -15, 1: -15, 2: -15 } }) } });
+  const grown = engine.buildStoryXmls({ TEXTO1: `${text}\n${body} Y un párrafo más que se añade al final de la nota.` })[t1.name];
+  assert.deepEqual(trackingOf(grown).slice(0, 4), ['-25', '-30', '-25', '-25'], 'los 3 párrafos iguales consumen sus retoques en orden (el 2.º, -30); el nuevo lleva solo el uniforme');
+  engine.setCopyfits({});
+  // los ajustes son de la plantilla: volver a cargar la misma los restaura (persistencia); otra plantilla no los ve
   engine.setCopyfits({ TEXTO1: { hash: textHash(text), tracking: { 1: -25 } } });
   await engine.loadFile(file);
-  assert.deepEqual(engine.getCopyfits(), {});
+  assert.deepEqual(Object.keys(engine.getCopyfits()), ['TEXTO1'], 'misma plantilla: se restauran');
+  await engine.loadFile({ ...file, name: 'otra.idml' });
+  assert.deepEqual(engine.getCopyfits(), {}, 'otra plantilla: sin ajustes');
+  await engine.loadFile(file);
+  engine.setCopyfits({});
+  await engine.loadFile(file);
+  assert.deepEqual(engine.getCopyfits(), {}, 'sin ajustes no queda nada guardado');
   console.log('copyfit OK');
 };
 main().catch(e => { console.error(e); process.exit(1); });

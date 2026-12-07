@@ -130,13 +130,15 @@ export const copyfitStories = async (
   jobId: string,
   stories: Record<string, string>,
   targets: string[],
-  opts: { maxDelta?: number, signal?: AbortSignal } = {}
+  opts: { maxDelta?: number, signal?: AbortSignal, recipe?: { uniform: number, scale?: number } } = {}
 ): Promise<Record<string, CopyfitResult>> => {
   const formData = new FormData();
   formData.append('job_id', jobId);
   formData.append('stories', JSON.stringify(stories));
   formData.append('targets', JSON.stringify(targets));
   if (opts.maxDelta != null) formData.append('max_delta', String(opts.maxDelta));
+  // `recipe`: no busca, solo mide los textos con la tipografía de un ajuste ya elegido (para comparar variantes del texto)
+  if (opts.recipe) formData.append('recipe', JSON.stringify(opts.recipe));
   const resp = await fetch(`${getApiUrl()}/copyfit`, { method: 'POST', headers: getAuthHeaders(), body: formData, signal: opts.signal });
   if (!resp.ok) {
     const err = await resp.json().catch(() => ({ detail: 'No se pudo ajustar' }));
@@ -192,10 +194,13 @@ export const convertDesigncraft = async (
  * Devuelve el .designcraft como Blob y los avisos (etiquetas no conservadas...).
  */
 export const convertIdmlToDesigncraft = async (
-  file: Blob & { name?: string }
+  file: Blob & { name?: string },
+  // Fotos que el IDML enlaza por nombre relativo (`file:NOMBRE.jpg`): se incrustan en el .designcraft
+  images: Array<{ name: string, file: Blob }> = []
 ): Promise<{ designcraft: Blob, warnings: string[] }> => {
   const formData = new FormData();
   formData.append('file', file, file.name || 'plantilla.idml');
+  for (const img of images) formData.append('images', img.file, img.name);
 
   const resp = await fetch(`${getApiUrl()}/convert-idml`, {
     method: 'POST',
