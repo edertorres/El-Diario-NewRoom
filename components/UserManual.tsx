@@ -301,8 +301,8 @@ export const UserManual: React.FC<UserManualProps> = ({ isOpen, onClose }) => {
             <div className="bg-indigo-50 border-l-4 border-indigo-500 p-4 rounded-r-lg">
               <h4 className="font-bold text-indigo-900 mb-2">Paso a paso</h4>
               <ol className="list-decimal list-inside space-y-2 text-indigo-800 text-sm">
-                <li>Inicia sesión con Google. En la pantalla de carga aparece <strong>Elige la edición y la página</strong>.</li>
-                <li>Elige la <strong>edición</strong> en el calendario (los días con carpeta están resaltados; por defecto, la próxima, o pulsa «Próxima edición») y pulsa tu <strong>página</strong>: cada una indica si está sin plantilla, lista para escribir o exportada. Crucigrama, clasificados y la portada falsa paga salen en gris, «fuera de la app». Las demás formas de cargar están en «Otras formas de abrir».</li>
+                <li>Inicia sesión con Google. La pantalla de carga muestra arriba <strong>Abrir plantilla</strong> (Google Drive, archivo local, conversión a .designcraft y demo) y debajo <strong>Elige la edición y la página</strong>.</li>
+                <li>Elige la <strong>edición</strong> en el calendario (los días con carpeta están resaltados; por defecto, la próxima, o pulsa «Próxima edición») y pulsa tu <strong>página</strong>: cada una indica si está sin plantilla, lista para escribir o exportada. Crucigrama, clasificados y la portada falsa paga salen en gris, «fuera de la app».</li>
                 <li>Si el maquetador ya dejó la maquetación en la carpeta (un archivo <code>.designcraft</code> que no termina en <code>_final</code>), se abre sola. Si hay varias, se abre la más reciente y te avisa de las otras.</li>
                 <li>Si la carpeta no tiene maquetación, se abre la galería: elige una plantilla y pulsa <strong>Guardar copia en la carpeta de la página</strong> (queda como <code>07_ES_NOTICIA.designcraft</code>) para que el maquetador la ajuste.</li>
                 <li>El <strong>folio</strong> (número de página, sección y fecha) se rellena solo con el nombre de las carpetas.</li>

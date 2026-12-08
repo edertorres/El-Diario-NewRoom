@@ -513,17 +513,9 @@ const App = () => {
                       {error}
                     </div>
                   )}
-                  {showPicker && (
-                    <EditionPicker
-                      rootFolderId={getEditionsRoot()!}
-                      excluded={getExcludedSections()}
-                      onOpen={handleOpenPage}
-                      busy={isLoading}
-                    />
-                  )}
-                  <details className="text-left group" open={!showPicker} data-testid="other-ways">
+                  <details className={`text-left group ${showPicker ? 'mb-8' : ''}`} open data-testid="other-ways">
                     <summary className="cursor-pointer select-none text-sm font-semibold text-gray-600 hover:text-gray-900 text-center list-none mb-4">
-                      Otras formas de abrir <span className="text-gray-400 group-open:hidden">▾</span><span className="text-gray-400 hidden group-open:inline">▴</span>
+                      Abrir plantilla <span className="text-gray-400 group-open:hidden">▾</span><span className="text-gray-400 hidden group-open:inline">▴</span>
                     </summary>
                   <div className="space-y-4">
                     <button
@@ -598,6 +590,14 @@ const App = () => {
                     </button>
                   </div>
                   </details>
+                  {showPicker && (
+                    <EditionPicker
+                      rootFolderId={getEditionsRoot()!}
+                      excluded={getExcludedSections()}
+                      onOpen={handleOpenPage}
+                      busy={isLoading}
+                    />
+                  )}
                 </div>
               </div>
               );
