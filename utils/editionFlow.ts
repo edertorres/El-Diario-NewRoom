@@ -1,8 +1,8 @@
 /**
  * Flujo de edición por carpeta de página (lógica pura, sin red ni DOM).
  *
- * Estructura en la unidad compartida:  <raíz de ediciones> / JUEVES_2026_12_03 / 07. ES NOTICIA / 07_ES_NOTICIA.designcraft
- *   - carpeta de edición: `<DÍA>_<AAAA>_<MM>_<DD>`; solo cuenta la fecha del final (el día, con o sin tilde, se ignora).
+ * Estructura en la unidad compartida:  <raíz de ediciones> / JUEVES_2026-12-03 / 07. ES NOTICIA / 07_ES_NOTICIA.designcraft
+ *   - carpeta de edición: `<DÍA>_<AAAA>-<MM>-<DD>` (o con `_`, `.`, `/`; también `<DÍA>_<DD>-<MM>-<AAAA>`); solo cuenta la fecha del final (el día, con o sin tilde, se ignora).
  *   - carpeta de página: `NN. SECCIÓN` (tolera `07.ESNOTICIA`); NN es el folio (par/impar).
  *   - algunas páginas no se hacen con la app (crucigrama, clasificados, portada falsa paga): lista configurable de exclusiones.
  *   - la plantilla de la página es el `.designcraft` que NO termina en `_final` (las exportaciones sí); si hay varios, el más reciente.
@@ -11,7 +11,7 @@
  * `.designcraft` de la plantilla (mover/redimensionar marcos, avisos AVISO…); `pickTemplateFile` y `detectNewerTemplate` ya
  * distinguen plantilla de exportación, de modo que lo que guarde el maquetador llegará al redactor como "versión más nueva".
  */
-import { dateToISO, isoToDate, type FolioForm } from './folio';
+import { dateToISO, parseEditionDate, type FolioForm } from './folio';
 import { normalizeTag } from './tagUtils';
 
 // --------------------------------------------------------------------------- //
@@ -26,12 +26,15 @@ const squash = (s: string): string => normName(s).replace(/[^A-Z0-9Ñ]/g, '');
 export interface EditionFolder { id: string; name: string; iso: string }
 export interface PageFolder { id: string; name: string; number: number; section: string }
 
-/** Fecha (ISO AAAA-MM-DD) de una carpeta de edición `<DÍA>_<AAAA>_<MM>_<DD>`; null si no casa o la fecha no existe. */
+/**
+ * Fecha (ISO AAAA-MM-DD) de una carpeta de edición: `MARTES_2026-12-08`, `JUEVES_2026_12_03`, `LUNES_07-12-2026`.
+ * Usa el mismo lector flexible que la exportación (`parseEditionDate`), pero la fecha debe ir al final del nombre; null si no hay
+ * fecha o no existe (mes 13, 30 de febrero). Carpetas como "Plantillas" o "PAUTAS" no son ediciones.
+ */
 export const parseEditionFolderName = (name: string): string | null => {
-    const m = /_(\d{4})_(\d{1,2})_(\d{1,2})\s*$/.exec(name.trim());
-    if (!m) return null;
-    const d = isoToDate(`${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`);
-    return d ? dateToISO(d) : null;
+    const s = name.trim();
+    if (!/\d[-_./]\d{1,2}[-_./]\d{1,4}$/.test(s)) return null;
+    return dateToISO(parseEditionDate(s)) || null;
 };
 
 /** Número y sección de una carpeta de página `NN. SECCIÓN` / `07.ESNOTICIA`; null si no empieza por número y punto. */
@@ -76,6 +79,47 @@ export const listPages = (folders: Array<{ id: string; name: string }>, excluded
         return p && !isExcludedSection(f.name, excluded) ? [{ id: f.id, name: f.name, number: p.number, section: p.section }] : [];
     }).sort((a, b) => a.number - b.number || a.name.localeCompare(b.name));
 
+/** Páginas de una edición con número, incluidas las excluidas (marcadas), por número: para mostrar el planillo completo. */
+export interface PageEntry extends PageFolder { excluded: boolean }
+export const listPageEntries = (folders: Array<{ id: string; name: string }>, excluded: string[] = DEFAULT_EXCLUDED_SECTIONS): PageEntry[] =>
+    folders.flatMap(f => {
+        const p = parsePageFolderName(f.name);
+        return p ? [{ id: f.id, name: f.name, number: p.number, section: p.section, excluded: isExcludedSection(f.name, excluded) }] : [];
+    }).sort((a, b) => a.number - b.number || a.name.localeCompare(b.name));
+
+/** Ejecuta `fn` sobre cada elemento con como mucho `limit` llamadas a la vez; conserva el orden y nunca rechaza (cada resultado es ok/error). */
+export const mapLimit = async <T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<Array<{ ok: true; value: R } | { ok: false; error: unknown }>> => {
+    const out: Array<{ ok: true; value: R } | { ok: false; error: unknown }> = new Array(items.length);
+    let next = 0;
+    const worker = async () => {
+        while (next < items.length) {
+            const i = next++;
+            try { out[i] = { ok: true, value: await fn(items[i]) }; } catch (error) { out[i] = { ok: false, error }; }
+        }
+    };
+    await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
+    return out;
+};
+
+// --------------------------------------------------------------------------- //
+// Calendario mensual
+// --------------------------------------------------------------------------- //
+/** Casillas de un mes (semana de lunes a domingo): `null` = hueco; si no, la fecha ISO. `month` = 1..12. */
+export const monthGrid = (year: number, month: number): Array<string | null> => {
+    const first = new Date(Date.UTC(year, month - 1, 1)).getUTCDay(); // 0 = domingo
+    const lead = (first + 6) % 7;
+    const days = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    const cells: Array<string | null> = Array(lead).fill(null);
+    for (let d = 1; d <= days; d++) cells.push(`${year}-${String(month).padStart(2, '0')}-${String(d).padStart(2, '0')}`);
+    while (cells.length % 7) cells.push(null);
+    return cells;
+};
+/** Mes anterior/siguiente (`delta` ±1) de `{y, m}`. */
+export const shiftMonth = (ym: { y: number; m: number }, delta: number): { y: number; m: number } => {
+    const t = ym.y * 12 + (ym.m - 1) + delta;
+    return { y: Math.floor(t / 12), m: (t % 12 + 12) % 12 + 1 };
+};
+
 // --------------------------------------------------------------------------- //
 // Archivos de la carpeta de página
 // --------------------------------------------------------------------------- //
@@ -94,6 +138,17 @@ export const templateCandidates = <T extends DriveFileLike>(files: T[]): T[] =>
 export const pickTemplateFile = <T extends DriveFileLike>(files: T[]): { file: T; others: T[] } | null => {
     const c = templateCandidates(files);
     return c.length ? { file: c[0], others: c.slice(1) } : null;
+};
+
+/** Estado de una página según su carpeta: sin plantilla, lista para escribir (hay .designcraft que no es `_final`) o exportada (hay `_final`). */
+export type PageStatus =
+    | { kind: 'sin-plantilla' }
+    | { kind: 'lista' }
+    | { kind: 'exportada'; modifiedTime?: string };
+export const pageStatusFromFiles = (files: DriveFileLike[]): PageStatus => {
+    const finals = files.filter(f => /\.designcraft$/i.test(f.name) && isFinalName(f.name)).sort((a, b) => time(b) - time(a));
+    if (finals.length) return { kind: 'exportada', modifiedTime: finals[0].modifiedTime };
+    return pickTemplateFile(files) ? { kind: 'lista' } : { kind: 'sin-plantilla' };
 };
 
 /** ¿Apareció una plantilla más nueva que la que se está usando? Devuelve la candidata o null. */

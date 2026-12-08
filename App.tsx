@@ -480,12 +480,15 @@ const App = () => {
                 }}
               />
             ) : (
+              (() => {
+              const showPicker = storageMode === 'google' && isAuthenticated && !!getEditionsRoot();
+              return (
               <div className="max-w-2xl mx-auto">
-                <div className="bg-white rounded-2xl shadow-xl border border-gray-200 p-12 text-center relative overflow-hidden">
+                <div className={`bg-white rounded-2xl shadow-xl border border-gray-200 text-center relative overflow-hidden ${showPicker ? 'px-12 pb-12 pt-4' : 'p-12'}`}>
                   <div className="absolute inset-x-0 -top-24 flex justify-center pointer-events-none">
                     <div className="h-96 w-96 bg-gradient-to-b from-indigo-50 to-transparent rounded-full blur-3xl opacity-85" />
                   </div>
-                  <div className="mx-auto mb-8 flex items-center justify-center">
+                  <div className={`mx-auto flex items-center justify-center ${showPicker ? 'mb-2' : 'mb-8'}`}>
                     <img
                       src="https://www.eldiario.com.co/wp-content/uploads/2025/04/9ff2a92a-26b4-43fb-8f87-351e8959920c-removebg-preview-e1743786500729.png"
                       alt="Logo IDML Injector"
@@ -493,20 +496,24 @@ const App = () => {
                       style={{ width: '500px', height: 'auto', maxWidth: '100%' }}
                     />
                   </div>
-                  <div className="mx-auto h-16 w-16 bg-indigo-50 rounded-full flex items-center justify-center mb-5 shadow-sm">
-                    <Upload className="text-indigo-600" size={28} />
-                  </div>
-                  <h2 className="text-2xl font-bold text-gray-900 mb-2">Carga tu Plantilla IDML</h2>
-                  <p className="text-gray-600 mb-8">
-                    Analizaremos los estilos e historias existentes para preparar la inyección de texto.
-                  </p>
+                  {!showPicker && (
+                    <>
+                      <div className="mx-auto h-16 w-16 bg-indigo-50 rounded-full flex items-center justify-center mb-5 shadow-sm">
+                        <Upload className="text-indigo-600" size={28} />
+                      </div>
+                      <h2 className="text-2xl font-bold text-gray-900 mb-2">Carga tu Plantilla IDML</h2>
+                      <p className="text-gray-600 mb-8">
+                        Analizaremos los estilos e historias existentes para preparar la inyección de texto.
+                      </p>
+                    </>
+                  )}
                   {error && (
                     <div className="mb-6 bg-red-50 text-red-600 p-3 rounded-lg flex items-center justify-center gap-2">
                       <AlertTriangle size={16} />
                       {error}
                     </div>
                   )}
-                  {storageMode === 'google' && isAuthenticated && getEditionsRoot() && (
+                  {showPicker && (
                     <EditionPicker
                       rootFolderId={getEditionsRoot()!}
                       excluded={getExcludedSections()}
@@ -514,6 +521,10 @@ const App = () => {
                       busy={isLoading}
                     />
                   )}
+                  <details className="text-left group" open={!showPicker} data-testid="other-ways">
+                    <summary className="cursor-pointer select-none text-sm font-semibold text-gray-600 hover:text-gray-900 text-center list-none mb-4">
+                      Otras formas de abrir <span className="text-gray-400 group-open:hidden">▾</span><span className="text-gray-400 hidden group-open:inline">▴</span>
+                    </summary>
                   <div className="space-y-4">
                     <button
                       onClick={() => {
@@ -586,8 +597,11 @@ const App = () => {
                       Probar con Estructura IDML Demo
                     </button>
                   </div>
+                  </details>
                 </div>
               </div>
+              );
+              })()
             )}
           </>
         )}
