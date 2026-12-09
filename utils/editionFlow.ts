@@ -87,6 +87,16 @@ export const listPageEntries = (folders: Array<{ id: string; name: string }>, ex
         return p ? [{ id: f.id, name: f.name, number: p.number, section: p.section, excluded: isExcludedSection(f.name, excluded) }] : [];
     }).sort((a, b) => a.number - b.number || a.name.localeCompare(b.name));
 
+/** ¿La página pertenece a alguna de las secciones del usuario? (compara sin tildes, mayúsculas ni signos: "Es noticia" = "07. ES NOTICIA"). */
+export const inUserSections = (p: { name: string; section: string }, sections: string[] | undefined | null): boolean => {
+    const mine = (sections ?? []).map(squash).filter(Boolean);
+    return mine.length > 0 && [squash(p.name), squash(p.section)].some(c => mine.includes(c));
+};
+
+/** Con secciones asignadas, sus páginas pasan primero (cada grupo conserva su orden); sin secciones, el orden no cambia. Nunca se oculta ninguna. */
+export const prioritizeBySections = <T extends { name: string; section: string }>(pages: T[], sections: string[] | undefined | null): T[] =>
+    !sections || sections.length === 0 ? pages : [...pages.filter(p => inUserSections(p, sections)), ...pages.filter(p => !inUserSections(p, sections))];
+
 /** Ejecuta `fn` sobre cada elemento con como mucho `limit` llamadas a la vez; conserva el orden y nunca rechaza (cada resultado es ok/error). */
 export const mapLimit = async <T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<Array<{ ok: true; value: R } | { ok: false; error: unknown }>> => {
     const out: Array<{ ok: true; value: R } | { ok: false; error: unknown }> = new Array(items.length);

@@ -5,7 +5,7 @@ import { pagesApi, type PageSummary } from '../services/pagesApi';
 import { ApiError } from '../services/pageSync';
 import {
   defaultEdition, listEditions, listPageEntries, mapLimit, monthGrid, shiftMonth, pageDraftKey, pageHasAviso, pageStateFromSummary, parseEditionFolderName,
-  adFiles, pendingAds, pendingAdsText,
+  adFiles, pendingAds, pendingAdsText, prioritizeBySections, inUserSections,
   type EditionFolder, type PageEntry, type PageFolder, type PageState,
 } from '../utils/editionFlow';
 import { formatSpanishDate, isoToDate } from '../utils/folio';
@@ -18,6 +18,8 @@ interface Props {
   onOpen: (page: PageFolder, edition: EditionFolder) => void;
   /** Solo para un maquetador (rol del servidor): abre el modo maquetador de la página. Sin esto no hay botón «Maquetar». */
   onLayout?: (page: PageFolder, edition: EditionFolder) => void;
+  /** Secciones del usuario (asignadas por el admin): sus páginas salen primero y resaltadas; las demás siguen ahí. */
+  mySections?: string[];
   busy?: boolean;
 }
 
@@ -61,7 +63,7 @@ const StatusBadge: React.FC<{ state: PageState | 'cargando' | 'desconocido'; avi
 );
 
 /** Paso "Elige la edición y la página": calendario de ediciones y planillo de páginas con su estado. */
-const EditionPicker: React.FC<Props> = ({ rootFolderId, excluded, onOpen, onLayout, busy }) => {
+const EditionPicker: React.FC<Props> = ({ rootFolderId, excluded, onOpen, onLayout, mySections, busy }) => {
   const [rootName, setRootName] = useState('');
   const [rootFolders, setRootFolders] = useState<Array<{ id: string; name: string }>>([]);
   const [editions, setEditions] = useState<EditionFolder[]>([]);
@@ -248,7 +250,7 @@ const EditionPicker: React.FC<Props> = ({ rootFolderId, excluded, onOpen, onLayo
               <p className="text-sm text-gray-500">La carpeta «{edition.name}» no tiene páginas (carpetas con nombre «NN. SECCIÓN»).</p>
             ) : (
               <div className="grid grid-cols-1 gap-2" data-testid="edition-pages">
-                {pages.map(p => p.excluded ? (
+                {prioritizeBySections(pages, mySections).map(p => p.excluded ? (
                   <div key={p.id} data-testid={`page-${p.number}`} aria-disabled="true"
                     className="flex items-center gap-3 px-3 py-2 rounded-lg bg-gray-100 border border-gray-200 text-gray-400 cursor-not-allowed">
                     <Ban size={16} className="shrink-0" />
@@ -257,16 +259,17 @@ const EditionPicker: React.FC<Props> = ({ rootFolderId, excluded, onOpen, onLayo
                     <span className="text-xs italic shrink-0">fuera de la app</span>
                   </div>
                 ) : (
-                  <div key={p.id} className="flex items-stretch gap-2" data-testid={`row-${p.number}`}>
+                  <div key={p.id} className="flex items-stretch gap-2" data-testid={`row-${p.number}`} data-mine={inUserSections(p, mySections) ? 'true' : undefined}>
                     <button
                       data-testid={`page-${p.number}`}
                       onClick={() => onOpen(p, edition)}
                       disabled={busy}
-                      className="flex-1 min-w-0 flex items-center gap-3 px-3 py-2 rounded-lg bg-white border border-gray-200 hover:border-indigo-400 hover:bg-indigo-50 text-left transition-colors disabled:opacity-50"
+                      className={`flex-1 min-w-0 flex items-center gap-3 px-3 py-2 rounded-lg border text-left transition-colors disabled:opacity-50 ${inUserSections(p, mySections) ? 'bg-indigo-50 border-indigo-400 ring-1 ring-indigo-300' : 'bg-white border-gray-200 hover:border-indigo-400 hover:bg-indigo-50'}`}
                     >
                       <FileText size={16} className="text-indigo-500 shrink-0" />
                       <span className="font-black text-indigo-700 tabular-nums w-7">{String(p.number).padStart(2, '0')}</span>
                       <span className="text-sm font-medium text-gray-800 truncate flex-1">{p.section}</span>
+                      {inUserSections(p, mySections) && <Chip testid={`badge-mia-${p.number}`} tone="text-indigo-700 bg-white border-indigo-300">tu sección</Chip>}
                       <span className="shrink-0">
                         <StatusBadge
                           state={summary === undefined ? 'cargando' : summary === null ? 'desconocido' : pageStateFromSummary(summary?.[pageDraftKey(edition.iso, p.number)])}

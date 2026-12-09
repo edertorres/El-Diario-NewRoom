@@ -39,9 +39,13 @@ services:
       - NODE_ENV=production
       - GOOGLE_DRIVE_CLIENT_ID=${GOOGLE_DRIVE_CLIENT_ID}
       - GOOGLE_DRIVE_CLIENT_SECRET=${GOOGLE_DRIVE_CLIENT_SECRET}
-      # Páginas en el servidor: quién puede entrar (opcional; vacío = cualquier cuenta de Google válida). Separados por comas.
-      - ALLOWED_EMAILS=${ALLOWED_EMAILS:-}
+      # Usuarios: se administran desde la app (pantalla «Usuarios»). Listas separadas por comas.
+      # ADMIN_EMAILS: administradores de arranque (activos y admin en cuanto inician sesión; quitar cuando haya otro admin).
+      - ADMIN_EMAILS=${ADMIN_EMAILS:-}
+      # ALLOWED_EMAIL_DOMAINS: dominios de confianza; entran activos como redactores. El resto de cuentas queda pendiente de aprobación.
       - ALLOWED_EMAIL_DOMAINS=${ALLOWED_EMAIL_DOMAINS:-}
+      # ALLOWED_EMAILS y MAQUETADOR_EMAILS: SOLO importación inicial (una vez, con la tabla de usuarios vacía). Después no mandan.
+      - ALLOWED_EMAILS=${ALLOWED_EMAILS:-}
       - MAQUETADOR_EMAILS=${MAQUETADOR_EMAILS:-}
     restart: always
 

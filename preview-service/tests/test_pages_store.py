@@ -54,8 +54,9 @@ def userinfo_url():
 def client(tmp_path, monkeypatch, userinfo_url):
     monkeypatch.setattr(appmod, "PAGES", ps.PageStore(tmp_path / "pages.db", tmp_path / "uploads"))
     monkeypatch.setattr(appmod, "USERINFO_URL", userinfo_url)
-    monkeypatch.delenv("ALLOWED_EMAILS", raising=False)
-    monkeypatch.delenv("ALLOWED_EMAIL_DOMAINS", raising=False)
+    for v in ("ALLOWED_EMAILS", "MAQUETADOR_EMAILS", "ADMIN_EMAILS"):
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setenv("ALLOWED_EMAIL_DOMAINS", "example.com")  # dominio de confianza: Ana, Beto y Z entran activos
     appmod._token_cache.clear()
     return TestClient(appmod.app)
 
@@ -89,16 +90,12 @@ def test_correo_sin_verificar_401(client):
     assert client.get(f"/pages/{KEY}", headers=H("tok-sinverificar")).status_code == 401
 
 
-def test_lista_de_correos_y_dominios(client, monkeypatch):
-    monkeypatch.setenv("ALLOWED_EMAIL_DOMAINS", "example.com")
+def test_dominio_de_confianza_y_pendientes(client, monkeypatch):
     assert client.get(f"/pages/{KEY}", headers=ANA).status_code == 200
-    assert client.get(f"/pages/{KEY}", headers=H("tok-ajeno")).status_code == 403
-    monkeypatch.setenv("ALLOWED_EMAILS", "x@otro.org")
-    appmod._token_cache.clear()
-    assert client.get(f"/pages/{KEY}", headers=H("tok-ajeno")).status_code == 200
+    r = client.get(f"/pages/{KEY}", headers=H("tok-ajeno"))
+    assert r.status_code == 403 and r.json()["detail"]["code"] == "account_pending"
 
 
-# ── páginas y notas ──────────────────────────────────────────────────────────
 def test_pagina_inexistente_y_creacion(client):
     r = client.get(f"/pages/{KEY}", headers=ANA)
     assert r.json()["exists"] is False

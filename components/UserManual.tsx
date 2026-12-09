@@ -12,7 +12,8 @@ import {
   Info,
   CheckCircle2,
   AlertCircle,
-  LayoutTemplate
+  LayoutTemplate,
+  Users,
 } from 'lucide-react';
 
 interface UserManualProps {
@@ -20,7 +21,7 @@ interface UserManualProps {
   onClose: () => void;
 }
 
-type Section = 'preparacion' | 'editor' | 'imagenes' | 'preview' | 'exportacion' | 'edicion' | 'maquetador';
+type Section = 'preparacion' | 'editor' | 'imagenes' | 'preview' | 'exportacion' | 'edicion' | 'maquetador' | 'usuarios';
 
 export const UserManual: React.FC<UserManualProps> = ({ isOpen, onClose }) => {
   const [activeSection, setActiveSection] = useState<Section>('preparacion');
@@ -35,6 +36,7 @@ export const UserManual: React.FC<UserManualProps> = ({ isOpen, onClose }) => {
     { id: 'exportacion', title: '5. Exportación y Drive', icon: <Download size={18} /> },
     { id: 'edicion', title: '6. Páginas de la edición', icon: <Cloud size={18} /> },
     { id: 'maquetador', title: '7. Modo maquetador', icon: <LayoutTemplate size={18} /> },
+    { id: 'usuarios', title: '8. Usuarios y roles', icon: <Users size={18} /> },
   ];
 
   const renderContent = () => {
@@ -347,7 +349,7 @@ export const UserManual: React.FC<UserManualProps> = ({ isOpen, onClose }) => {
               <LayoutTemplate className="text-fuchsia-600" /> Modo maquetador
             </h3>
             <p className="text-gray-600 leading-relaxed">
-              Solo lo ven los correos que el administrador autoriza en el servidor (variable <code className="bg-gray-100 px-1 rounded">MAQUETADOR_EMAILS</code>): en el planillo, cada página lleva un botón
+              Solo lo ven los usuarios con rol <strong>maquetador</strong> (o administrador), que asigna un admin en la pantalla <strong>Usuarios</strong>: en el planillo, cada página lleva un botón
               <strong> Maquetar</strong> junto a la fila. Sirve para colocar los avisos y reacomodar los marcos de noticias sin salir de la app. Los redactores no necesitan hacer nada:
               reciben el cambio con <strong>Actualizar maquetación</strong> y conservan sus textos, que están guardados en el servidor.
             </p>
@@ -367,6 +369,41 @@ export const UserManual: React.FC<UserManualProps> = ({ isOpen, onClose }) => {
             <div className="flex items-start gap-3 bg-amber-50 p-4 rounded-lg text-amber-800 text-sm">
               <Info className="shrink-0" size={18} />
               <p>Fuera de alcance: crear o borrar marcos de noticias y los avisos de página completa (<strong>POR PAGA</strong>), que siguen haciéndose fuera de la app.</p>
+            </div>
+          </div>
+        );
+      case 'usuarios':
+        return (
+          <div className="space-y-6" data-testid="manual-usuarios">
+            <h3 className="text-xl font-bold text-gray-900 flex items-center gap-2">
+              <Users className="text-indigo-600" /> Usuarios y roles
+            </h3>
+            <p className="text-gray-600 leading-relaxed">
+              El acceso se gestiona desde la propia app. La primera vez que alguien inicia sesión con Google se crea su usuario: si su correo es de un dominio de confianza entra
+              directamente como <strong>redactor</strong>; si no, queda <strong>pendiente</strong> y verá «Tu acceso está pendiente de aprobación» hasta que un administrador lo apruebe.
+            </p>
+            <div className="bg-indigo-50 border-l-4 border-indigo-500 p-4 rounded-r-lg">
+              <h4 className="font-bold text-indigo-900 mb-2">Roles (cada uno incluye los anteriores)</h4>
+              <ul className="list-disc list-inside space-y-1 text-indigo-900 text-sm">
+                <li><strong>Redactor</strong>: abre su página, escribe, ajusta y envía.</li>
+                <li><strong>Maquetador</strong>: además ve el botón <em>Maquetar</em> (avisos y marcos).</li>
+                <li><strong>Administrador</strong>: además ve <em>Usuarios</em> en la cabecera.</li>
+              </ul>
+            </div>
+            <div className="bg-gray-50 border border-gray-200 p-4 rounded-lg">
+              <h4 className="font-bold text-gray-900 mb-2">Si eres administrador</h4>
+              <ol className="list-decimal list-inside space-y-2 text-gray-700 text-sm">
+                <li>Pulsa <strong>Usuarios</strong> en la cabecera (el número naranja son las solicitudes pendientes).</li>
+                <li><strong>Pendientes</strong>: aprueba con un clic eligiendo el rol (<em>redactor</em>, <em>maquetador</em> o <em>admin</em>).</li>
+                <li><strong>Activos</strong>: cambia el rol en el desplegable o <em>Desactivar</em>. <strong>Desactivados</strong>: <em>Reactivar</em>. Los cambios valen al instante.</li>
+                <li><strong>Secciones</strong> (opcional): escribe las secciones de cada persona separadas por comas (<code>Deportes, Política</code>). En el planillo sus páginas salen primero y resaltadas como «tu sección»; las demás siguen visibles.</li>
+                <li><strong>Registro de cambios</strong>: quién cambió qué y cuándo, incluidas las altas automáticas.</li>
+                <li>No puedes quitarte el rol de administrador ni desactivarte, y siempre debe quedar al menos un administrador activo.</li>
+              </ol>
+            </div>
+            <div className="flex items-start gap-3 bg-amber-50 p-4 rounded-lg text-amber-800 text-sm">
+              <Info className="shrink-0" size={18} />
+              <p>Si estás pendiente o te desactivaron, pulsa <strong>Volver a comprobar</strong> cuando un administrador te avise: no hace falta cerrar sesión.</p>
             </div>
           </div>
         );

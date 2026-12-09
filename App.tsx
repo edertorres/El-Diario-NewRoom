@@ -21,12 +21,15 @@ import {
 } from './utils/editionFlow';
 import { loadFits } from './utils/fitStore';
 import { PageSync, ApiError, batchFromStories, planMigration, type PageRecord, type TemplateSource } from './services/pageSync';
-import { pagesApi } from './services/pagesApi';
+import { pagesApi, ACCESS_CHANGED_EVENT, type Me } from './services/pagesApi';
+import AccessGate from './components/AccessGate';
+import UsersAdmin from './components/UsersAdmin';
+import { usersApi } from './services/usersApi';
 import { googleAuth } from './services/googleAuth';
 import { nextcloudAuth } from './services/nextcloudAuth';
 import { storageManager } from './services/storage/StorageManager';
 import NextcloudAuthButton from './components/NextcloudAuthButton';
-import { Layout, Upload, AlertTriangle, FileType, Cloud, BookOpen, Settings } from 'lucide-react';
+import { Layout, Upload, AlertTriangle, FileType, Cloud, BookOpen, Settings, Users } from 'lucide-react';
 
 const PAGE_CHECK_MS = 3 * 60 * 1000;
 const App = () => {
@@ -70,8 +73,14 @@ const App = () => {
   const [pageUpdating, setPageUpdating] = useState(false);
   const [pageMessage, setPageMessage] = useState<string | null>(null);
   const [layoutReport, setLayoutReport] = useState<(LayoutDiff & { file: string }) | null>(null);
-  // --- Modo maquetador (solo si el servidor da el rol: MAQUETADOR_EMAILS) ---
-  const [isMaquetador, setIsMaquetador] = useState(false);
+  // --- Roles y estado de la cuenta, según el servidor (`/me`): maquetador y admin incluyen al redactor ---
+  const [me, setMe] = useState<Me | null>(null);
+  const [showUsers, setShowUsers] = useState(false);
+  const [pendingUsers, setPendingUsers] = useState(0);
+  const isMaquetador = !!me?.roles.includes('maquetador');
+  const isAdmin = !!me?.roles.includes('admin');
+  // Sesión de Google sin acceso (pendiente o desactivado): solo se ve la pantalla de espera
+  const noAccess = storageMode === 'google' && isAuthenticated && !!me && me.status !== 'activo';
   const [layoutCtx, setLayoutCtx] = useState<{
     page: PageFolder; edition: EditionFolder; session: LayoutSession; baseName: string; adsFailed: string[];
   } | null>(null);
@@ -95,13 +104,26 @@ const App = () => {
   // Al cerrar la app la página suelta sus bloqueos y guarda lo pendiente
   useEffect(() => () => { pageSyncRef.current?.dispose(); }, []);
 
-  // Rol de la sesión: solo un maquetador ve el botón «Maquetar»
+  // Rol y estado de la sesión: al iniciar sesión, al pulsar «Volver a comprobar» y cuando el servidor corta el acceso a mitad de uso
+  const refreshMe = useCallback(async () => {
+    try { setMe(await pagesApi.me()); } catch { setMe(null); }
+  }, []);
   useEffect(() => {
-    if (!isAuthenticated) { setIsMaquetador(false); return; }
+    if (!isAuthenticated) { setMe(null); setShowUsers(false); return; }
+    void refreshMe();
+    const onChanged = () => { void refreshMe(); };
+    window.addEventListener(ACCESS_CHANGED_EVENT, onChanged);
+    return () => window.removeEventListener(ACCESS_CHANGED_EVENT, onChanged);
+  }, [isAuthenticated, refreshMe]);
+  // Contador de pendientes junto al botón «Usuarios» (solo admin)
+  useEffect(() => {
+    if (!isAdmin) { setPendingUsers(0); return; }
     let alive = true;
-    pagesApi.me().then(me => { if (alive) setIsMaquetador(me.roles.includes('maquetador')); }).catch(() => { if (alive) setIsMaquetador(false); });
-    return () => { alive = false; };
-  }, [isAuthenticated]);
+    const load = () => usersApi.list('pendiente').then(r => { if (alive) setPendingUsers(r.users.length); }).catch(() => { /* el contador es opcional */ });
+    void load();
+    const t = window.setInterval(() => { if (document.visibilityState !== 'hidden') void load(); }, 60000);
+    return () => { alive = false; window.clearInterval(t); };
+  }, [isAdmin]);
 
   // Sincronizar storageManager con la selección del usuario
   useEffect(() => {
@@ -602,7 +624,17 @@ const App = () => {
                 2. Mapear e Inyectar
               </span>
             </div>
-            <div className="border-l border-gray-200 pl-6">
+            <div className="border-l border-gray-200 pl-6 flex items-center gap-3">
+              {isAdmin && storageMode === 'google' && (
+                <button
+                  onClick={() => setShowUsers(v => !v)}
+                  data-testid="open-users"
+                  className={`relative flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-bold transition-all ${showUsers ? 'bg-indigo-600 text-white' : 'bg-gray-100 text-gray-700 hover:bg-gray-200'}`}
+                >
+                  <Users size={16} /> Usuarios
+                  {pendingUsers > 0 && <span data-testid="pending-badge" className="ml-1 min-w-5 h-5 px-1.5 rounded-full bg-amber-500 text-white text-xs flex items-center justify-center">{pendingUsers}</span>}
+                </button>
+              )}
               {storageMode === 'google' ? (
                 <GoogleAuthButton onAuthChange={setIsAuthenticated} />
               ) : (
@@ -616,6 +648,11 @@ const App = () => {
       </header>
 
       <main className="max-w-[98%] mx-auto px-4 py-6">
+        {noAccess && me && <AccessGate me={me} onRecheck={refreshMe} />}
+        {!noAccess && isAdmin && showUsers && me && (
+          <UsersAdmin selfEmail={me.email} onClose={() => setShowUsers(false)} onPending={setPendingUsers} />
+        )}
+        {!noAccess && !(isAdmin && showUsers) && (<>
         {convertWarnings.length > 0 && (
           <div className="mb-4 bg-amber-50 text-amber-800 p-3 rounded-lg flex items-start gap-2 text-sm">
             <AlertTriangle size={16} className="mt-0.5 shrink-0" />
@@ -777,6 +814,7 @@ const App = () => {
                       excluded={getExcludedSections()}
                       onOpen={handleOpenPage}
                       onLayout={isMaquetador ? (p, e) => void startLayout(p, e) : undefined}
+                      mySections={me?.sections}
                       busy={isLoading}
                     />
                   )}
@@ -825,6 +863,7 @@ const App = () => {
             autoOpenWrite={autoOpenWrite}
           />
         )}
+        </>)}
       </main>
 
       <UserManual

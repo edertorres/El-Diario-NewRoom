@@ -6,7 +6,7 @@ import {
   parseEditionFolderName, parsePageFolderName, isExcludedSection, parseExcludedList, listEditions, defaultEdition, listPages,
   pickTemplateFile, templateCandidates, listPageEntries, mapLimit, monthGrid, shiftMonth, pageStatusFromFiles, detectNewerTemplate, isFinalName, pageBaseName, pageTemplateFileName, pageExportNames,
   pageDraftKey, pageFitsKey, folioFromPage, loadPageText, savePageText, MAX_PAGE_DRAFTS, diffLayouts, markFitsStale,
-  pageStateFromSummary, pageHasAviso,
+  pageStateFromSummary, pageHasAviso, inUserSections, prioritizeBySections,
 } from '../utils/editionFlow.ts';
 import { loadFits, saveFits } from '../utils/fitStore.ts';
 
@@ -202,3 +202,17 @@ const mem = () => { const m = new Map<string, string>(); return { m, getItem: (k
   assert.equal(pageHasAviso(undefined, null), false);
 }
 console.log('editionFlow.test.ts OK');
+
+// ---- secciones del usuario: sus páginas primero, sin ocultar las demás
+{
+  const pg = (number: number, section: string) => ({ id: String(number), name: `${String(number).padStart(2, '0')}. ${section}`, number, section });
+  const pages = [pg(1, 'PORTADA'), pg(2, 'POLÍTICA'), pg(7, 'ES NOTICIA'), pg(9, 'DEPORTES'), pg(10, 'DEPORTES')];
+  assert.deepEqual(prioritizeBySections(pages, undefined), pages);
+  assert.deepEqual(prioritizeBySections(pages, []), pages);
+  assert.deepEqual(prioritizeBySections(pages, ['deportes', 'Es  noticia']).map(p => p.number), [7, 9, 10, 1, 2], 'primero las suyas, luego el resto en su orden');
+  assert.equal(prioritizeBySections(pages, ['politica']).length, 5, 'no se oculta ninguna');
+  assert.equal(inUserSections(pg(2, 'POLÍTICA'), ['Política']), true, 'sin tildes ni mayúsculas');
+  assert.equal(inUserSections(pg(2, 'POLÍTICA'), ['Deportes']), false);
+  assert.equal(inUserSections(pg(2, 'POLÍTICA'), ['']), false);
+}
+console.log('editionFlow: secciones de usuario OK');

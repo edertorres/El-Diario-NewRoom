@@ -7,7 +7,10 @@ import {
 
 const enc = encodeURIComponent;
 
-async function request(method: string, path: string, opts: { json?: unknown; form?: FormData; keepalive?: boolean } = {}): Promise<Response> {
+/** Se dispara cuando el servidor responde 403 por cuenta pendiente o desactivada. */
+export const ACCESS_CHANGED_EVENT = 'idml-access-changed';
+
+export async function request(method: string, path: string, opts: { json?: unknown; form?: FormData; keepalive?: boolean } = {}): Promise<Response> {
     const token = googleAuth.getAccessToken();
     if (!token) throw new ApiError('Inicia sesión con Google para usar las páginas del servidor.', 401, { message: 'Sin sesión de Google' });
     const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
@@ -23,6 +26,9 @@ async function request(method: string, path: string, opts: { json?: unknown; for
     if (!resp.ok) {
         let detail: any;
         try { detail = (await resp.json())?.detail; } catch { /* sin cuerpo JSON */ }
+        if (resp.status === 403 && (detail?.code === 'account_pending' || detail?.code === 'account_disabled') && typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent(ACCESS_CHANGED_EVENT)); // la sesión perdió el acceso a mitad de uso: la app vuelve a leer /me
+        }
         const msg = typeof detail === 'string' ? detail : detail?.message ?? `Error ${resp.status} del servidor`;
         throw new ApiError(msg, resp.status, typeof detail === 'string' ? { message: detail } : detail);
     }
@@ -53,8 +59,11 @@ export const pagesApi: PagesApi & {
     async me() { return (await request('GET', '/me')).json() as Promise<Me>; },
 };
 
-/** Quién es y qué puede hacer, según el servidor (`MAQUETADOR_EMAILS` da el rol de maquetador). */
-export interface Me { email: string; name: string; roles: Array<'redactor' | 'maquetador'> }
+export type UserRole = 'redactor' | 'maquetador' | 'admin';
+export type UserStatus = 'pendiente' | 'activo' | 'desactivado';
+
+/** Quién es y qué puede hacer, según el servidor. `roles` incluye los inferiores (admin = redactor + maquetador + admin) y va vacío si la cuenta no está activa. */
+export interface Me { email: string; name: string; picture?: string | null; role: UserRole; status: UserStatus; roles: UserRole[]; sections: string[] }
 
 export interface PageSummary {
     key: string;

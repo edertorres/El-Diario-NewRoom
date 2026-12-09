@@ -54,8 +54,29 @@ Todas las rutas piden `Authorization: Bearer <access token de Google>` (se valid
 | `POST` / `GET` / `DELETE /pages/{key}/images/{label}` | foto de una etiqueta (multipart, máx. 25 MB) |
 | `POST /pages/{key}/sent` | marca la página como enviada a diagramación |
 | `GET /editions/{AAAA-MM-DD}/summary` | estado de las páginas de la edición (planillo) |
+| `GET /me` | quién eres, rol y estado (responde también a pendientes y desactivados) |
 
-Variables de entorno: `ALLOWED_EMAILS` y `ALLOWED_EMAIL_DOMAINS` (listas separadas por comas; si ninguna está definida entra cualquier cuenta de Google válida; 403 si el correo no está) y, solo para pruebas, `GOOGLE_USERINFO_URL` (userinfo simulado).
+#### Usuarios y permisos
+Los permisos viven en la tabla `users` de la misma SQLite (`database/pages.db`; migración automática al arrancar) y se administran desde la app (pantalla «Usuarios», solo admin). `user_audit` guarda quién cambió qué y cuándo.
+- **Roles** en orden (cada uno incluye los anteriores): `redactor` < `maquetador` < `admin`. **Estados**: `pendiente`, `activo`, `desactivado`. **Secciones**: lista opcional por usuario (el planillo muestra primero sus páginas).
+- **Alta automática**: la primera vez que llega un token válido se crea el usuario. Correo de un dominio de `ALLOWED_EMAIL_DOMAINS`: `activo` y `redactor`. Correo de `ADMIN_EMAILS`: `activo` y `admin` (también si ya existía; mientras siga en la variable se vuelve a promover en cada acceso, así que quítalo cuando haya otro admin). El resto: `pendiente`.
+- **Pendientes y desactivados** reciben 403 con `detail.code` = `account_pending` / `account_disabled` en todos los endpoints de páginas, editions y `/layout/*`. `/me` responde siempre (`email`, `name`, `picture`, `role`, `status`, `roles`, `sections`; `roles` va vacío si no está activo). Sin rol suficiente: 403 `role_required`.
+- **Rol y estado se leen de la base en cada petición** (la caché de 5 min solo guarda la identidad de Google), así que los cambios valen al instante.
+
+| Ruta (admin) | Qué hace |
+| --- | --- |
+| `GET /users?status=` | lista de usuarios (filtro opcional por estado) y número de pendientes |
+| `PATCH /users/{email}` | cambia `role`, `status` y/o `sections`; cada cambio se audita. Aprobar = `{"status":"activo","role":"maquetador"}` |
+| `GET /users/audit?limit=&email=` | registro de cambios, el más reciente primero |
+
+Reglas: un admin no puede quitarse a sí mismo el rol admin ni desactivarse (403 `self_lockout`) y nunca puede quedar cero admins activos (409 `last_admin`).
+
+Variables de entorno:
+- `ADMIN_EMAILS`: admins de arranque (separados por comas).
+- `ALLOWED_EMAIL_DOMAINS`: dominios de confianza; sus correos entran activos como redactores. Ya no bloquea a nadie: los demás quedan pendientes.
+- `ALLOWED_EMAILS` y `MAQUETADOR_EMAILS`: **solo importación inicial**. Una sola vez, si la tabla `users` está vacía, los primeros se crean activos redactores y los segundos activos maquetadores, para que nadie pierda el acceso. Después se ignoran.
+- `GOOGLE_USERINFO_URL`: solo para pruebas (userinfo simulado).
+
 En producción hay que montar `/app/database` (base de datos) y `/app/uploads` (fotos) como volúmenes para que sobrevivan a un redeploy.
 
 ### Otros

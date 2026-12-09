@@ -1,5 +1,5 @@
 """Modo maquetador con designcraft-cli: colocar un PDF y una JPG, acortar, mover, redimensionar, quitar y recolocar; exportar y
-reabrir; y los endpoints /me y /layout/* con su control de roles (403 sin MAQUETADOR_EMAILS)."""
+reabrir; y los endpoints /me y /layout/* con su control de roles (403 sin rol de maquetador)."""
 import json
 import os
 import sys
@@ -226,9 +226,11 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(appmod, "USERINFO_URL", f"http://127.0.0.1:{srv.server_port}/userinfo")
     monkeypatch.setattr(appmod, "TEMP_BASE", tmp_path / "temp")
     (tmp_path / "temp").mkdir()
+    # importación inicial de las listas antiguas (la tabla de usuarios arranca vacía)
     monkeypatch.setenv("MAQUETADOR_EMAILS", " maq@example.com , otro@example.com")
-    monkeypatch.delenv("ALLOWED_EMAILS", raising=False)
+    monkeypatch.setenv("ALLOWED_EMAILS", "ana@example.com")
     monkeypatch.delenv("ALLOWED_EMAIL_DOMAINS", raising=False)
+    monkeypatch.delenv("ADMIN_EMAILS", raising=False)
     appmod._token_cache.clear()
     yield TestClient(appmod.app), appmod, tmp_path
     srv.shutdown()
@@ -251,7 +253,8 @@ def _open(c, tmp, headers=H_MAQ, key="2026-12-07|07", ads=None):
 def test_me_and_roles(client):
     c, _, _ = client
     assert c.get("/me").status_code == 401
-    assert c.get("/me", headers=H_ANA).json() == {"email": "ana@example.com", "name": "Ana", "roles": ["redactor"]}
+    ana = c.get("/me", headers=H_ANA).json()
+    assert (ana["email"], ana["name"], ana["roles"], ana["status"]) == ("ana@example.com", "Ana", ["redactor"], "activo")
     assert c.get("/me", headers=H_MAQ).json()["roles"] == ["redactor", "maquetador"]  # sin importar mayúsculas ni espacios en la lista
 
 

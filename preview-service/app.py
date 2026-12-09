@@ -150,8 +150,11 @@ class LogEntry(BaseModel):
 
 
 # ── Páginas de la edición en el servidor (persistencia y colaboración) ───────
-# Autenticación: el frontend manda el access token de Google; se valida contra userinfo (caché de 5 min por token).
-# ALLOWED_EMAILS / ALLOWED_EMAIL_DOMAINS (separados por comas) limitan quién entra; sin ninguna, entra cualquier cuenta válida.
+# Autenticación: el frontend manda el access token de Google; se valida contra userinfo (caché de 5 min por token; solo la identidad).
+# Permisos: tabla `users` (alta automática en el primer acceso; ver `PageStore.sign_in`). Rol y estado se leen de la base en cada petición,
+# así que un cambio del admin vale al instante y no hay caché de rol que invalidar.
+# Variables: ALLOWED_EMAIL_DOMAINS = dominios de confianza (entran activos como redactores); ADMIN_EMAILS = admins de arranque;
+# ALLOWED_EMAILS y MAQUETADOR_EMAILS = solo importación inicial (una vez, con la tabla de usuarios vacía).
 # GOOGLE_USERINFO_URL solo se cambia en pruebas (apuntar a un userinfo simulado).
 USERINFO_URL = os.environ.get("GOOGLE_USERINFO_URL", "https://www.googleapis.com/oauth2/v3/userinfo")
 TOKEN_CACHE_TTL = 300
@@ -163,15 +166,7 @@ def _csv_env(name: str) -> List[str]:
     return [x.strip().lower() for x in os.environ.get(name, "").split(",") if x.strip()]
 
 
-def email_allowed(email: str) -> bool:
-    emails, domains = _csv_env("ALLOWED_EMAILS"), _csv_env("ALLOWED_EMAIL_DOMAINS")
-    if not emails and not domains:
-        return True
-    email = email.lower()
-    return email in emails or email.rsplit("@", 1)[-1] in [d.lstrip("@") for d in domains]
-
-
-async def current_user(authorization: Optional[str] = Header(default=None)) -> dict:
+async def _google_identity(authorization: Optional[str]) -> dict:
     token = ""
     if authorization and authorization.lower().startswith("bearer "):
         token = authorization[7:].strip()
@@ -198,32 +193,67 @@ async def current_user(authorization: Optional[str] = Header(default=None)) -> d
     email = str(info.get("email") or "").strip().lower()
     if not email or info.get("email_verified") is False:
         raise HTTPException(status_code=401, detail="La cuenta de Google no tiene un correo verificado")
-    if not email_allowed(email):
-        raise HTTPException(status_code=403, detail="Tu correo no está autorizado para usar la app")
-    user = {"email": email, "name": str(info.get("name") or email.split("@")[0])}
+    picture = info.get("picture")
+    ident = {"email": email, "name": str(info.get("name") or email.split("@")[0]), "picture": picture if isinstance(picture, str) else None}
     with _token_lock:
         if len(_token_cache) > 500:
             for k in [k for k, v in _token_cache.items() if v[1] <= now]:
                 _token_cache.pop(k, None)
-        _token_cache[token] = (user, now + TOKEN_CACHE_TTL)
+        _token_cache[token] = (ident, now + TOKEN_CACHE_TTL)
+    return ident
+
+
+async def _session_user(authorization: Optional[str]) -> dict:
+    ident = await _google_identity(authorization)
+    return await asyncio.to_thread(
+        PAGES.sign_in,
+        ident["email"], ident["name"], ident["picture"],
+        trusted_domains=_csv_env("ALLOWED_EMAIL_DOMAINS"), admin_emails=_csv_env("ADMIN_EMAILS"),
+        import_emails=_csv_env("ALLOWED_EMAILS"), import_maquetadores=_csv_env("MAQUETADOR_EMAILS"),
+    )
+
+
+async def session_user(authorization: Optional[str] = Header(default=None)) -> dict:
+    """Cualquier token válido; da de alta al usuario la primera vez. Devuelve su fila (rol y estado actuales) sin exigir que esté activo."""
+    return await _session_user(authorization)
+
+
+async def current_user(authorization: Optional[str] = Header(default=None)) -> dict:
+    """Usuario activo: pendientes y desactivados reciben 403 con `code` (`account_pending` / `account_disabled`)."""
+    user = await _session_user(authorization)
+    if user["status"] == "pendiente":
+        raise HTTPException(status_code=403, detail={"code": "account_pending", "message": "Tu acceso está pendiente de aprobación"})
+    if user["status"] != "activo":
+        raise HTTPException(status_code=403, detail={"code": "account_disabled", "message": "Tu acceso está desactivado"})
     return user
 
 
-# Roles: todos son redactores; los correos de MAQUETADOR_EMAILS (separados por comas) además son maquetadores
-# (colocar avisos y mover/redimensionar marcos). Se lee en cada petición: cambiarla en Coolify solo pide reiniciar el servicio.
-def is_maquetador(email: str) -> bool:
-    return (email or "").strip().lower() in _csv_env("MAQUETADOR_EMAILS")
+def _need_role(user: dict, role: str, msg: str) -> dict:
+    if pages_store.role_rank(user["role"]) < pages_store.role_rank(role):
+        raise HTTPException(status_code=403, detail={"code": "role_required", "message": msg})
+    return user
+
+
+def is_maquetador(user: dict) -> bool:
+    return pages_store.role_rank(user["role"]) >= pages_store.role_rank("maquetador")
 
 
 async def maquetador_user(user: dict = Depends(current_user)) -> dict:
-    if not is_maquetador(user["email"]):
-        raise HTTPException(status_code=403, detail="Solo un maquetador puede usar el modo maquetador")
-    return user
+    return _need_role(user, "maquetador", "Solo un maquetador puede usar el modo maquetador")
+
+
+async def admin_user(user: dict = Depends(current_user)) -> dict:
+    return _need_role(user, "admin", "Solo un administrador puede gestionar usuarios")
+
+
+def _public_user(u: dict) -> dict:
+    return {k: u[k] for k in ("email", "name", "picture", "role", "status", "roles", "sections")}
 
 
 @app.get("/me")
-def me(user: dict = Depends(current_user)):
-    return {"email": user["email"], "name": user["name"], "roles": ["redactor", "maquetador"] if is_maquetador(user["email"]) else ["redactor"]}
+def me(user: dict = Depends(session_user)):
+    """Siempre responde (también a pendientes y desactivados) para que el frontend muestre su pantalla de espera."""
+    return _public_user(user)
 
 
 PAGES = pages_store.PageStore(BASE_DIR / "database" / "pages.db", BASE_DIR / "uploads")
@@ -258,7 +288,7 @@ def get_page(key: str, user: dict = Depends(current_user)):
 def put_page(key: str, body: PagePut, user: dict = Depends(current_user)):
     sent = body.model_fields_set
     kw = {f: getattr(body, f) for f in ("edition_folder_id", "page_folder_id", "template_source", "con_aviso", "avisos") if f in sent}
-    if "avisos" in kw and not is_maquetador(user["email"]):
+    if "avisos" in kw and not is_maquetador(user):
         raise HTTPException(status_code=403, detail="Solo un maquetador puede registrar los avisos de la página")
     try:
         return {"exists": True, **PAGES.put_page(key, user, **kw)}
@@ -332,6 +362,37 @@ def edition_summary(iso: str, user: dict = Depends(current_user)):
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", iso):
         raise HTTPException(status_code=400, detail="Fecha no válida (AAAA-MM-DD)")
     return {"iso": iso, "pages": PAGES.summary(iso), "server_time": time.time()}
+
+
+# ── Administración de usuarios (solo admin) ──────────────────────────────────
+
+class UserPatch(BaseModel):
+    role: Optional[str] = None
+    status: Optional[str] = None
+    sections: Optional[List[str]] = None
+
+
+@app.get("/users")
+def list_users(status: Optional[str] = Query(None), user: dict = Depends(admin_user)):
+    try:
+        return {"users": PAGES.list_users(status), "pending": len(PAGES.list_users("pendiente"))}
+    except pages_store.StoreError as e:
+        _raise(e)
+
+
+@app.get("/users/audit")
+def users_audit(limit: int = Query(200, ge=1, le=1000), email: Optional[str] = Query(None), user: dict = Depends(admin_user)):
+    return {"audit": PAGES.user_audit(limit, email)}
+
+
+@app.patch("/users/{email}")
+def patch_user(email: str, body: UserPatch, user: dict = Depends(admin_user)):
+    sent = body.model_fields_set
+    kw = {f: getattr(body, f) for f in ("role", "status", "sections") if f in sent and (f == "sections" or getattr(body, f) is not None)}
+    try:
+        return PAGES.update_user(user["email"], email, **kw)
+    except pages_store.StoreError as e:
+        _raise(e)
 
 
 # ── Jobs de análisis (limpieza de assets) ────────────────────────────────────
@@ -789,7 +850,7 @@ def _drop_job(job_id: str, tmp_dir: Path):
     _layout_locks.pop(job_id, None)
     shutil.rmtree(tmp_dir, ignore_errors=True)
 
-# ── Modo maquetador: avisos y marcos de una página (solo MAQUETADOR_EMAILS) ──────────────────────────────────────────────
+# ── Modo maquetador: avisos y marcos de una página (rol maquetador o admin) ──────────────────────────────────────────────
 # Un job de maquetación guarda la plantilla y los avisos; cada /layout/{job}/apply reproduce la lista completa de operaciones
 # del cliente desde la plantilla (deshacer = mandar la lista sin la última). Si el job expira (JOB_TTL sin uso) responde 410 y el
 # cliente vuelve a abrir (/layout/open) con lo que ya tiene en memoria.
