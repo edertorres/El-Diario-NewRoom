@@ -151,9 +151,9 @@ class LogEntry(BaseModel):
 
 # ── Páginas de la edición en el servidor (persistencia y colaboración) ───────
 # Autenticación: el frontend manda el access token de Google; se valida contra userinfo (caché de 5 min por token; solo la identidad).
-# Permisos: tabla `users` (alta automática en el primer acceso; ver `PageStore.sign_in`). Rol y estado se leen de la base en cada petición,
+# Permisos: tabla `users` (el admin da de alta las cuentas con POST /users; solo se crean solas las de ADMIN_EMAILS y ALLOWED_EMAIL_DOMAINS; ver `PageStore.sign_in`). Rol y estado se leen de la base en cada petición,
 # así que un cambio del admin vale al instante y no hay caché de rol que invalidar.
-# Variables: ALLOWED_EMAIL_DOMAINS = dominios de confianza (entran activos como redactores); ADMIN_EMAILS = admins de arranque;
+# Variables: ALLOWED_EMAIL_DOMAINS = dominios de confianza (entran activos como redactores); ADMIN_EMAILS = admins de arranque (basta con esta);
 # ALLOWED_EMAILS y MAQUETADOR_EMAILS = solo importación inicial (una vez, con la tabla de usuarios vacía).
 # GOOGLE_USERINFO_URL solo se cambia en pruebas (apuntar a un userinfo simulado).
 USERINFO_URL = os.environ.get("GOOGLE_USERINFO_URL", "https://www.googleapis.com/oauth2/v3/userinfo")
@@ -221,6 +221,8 @@ async def session_user(authorization: Optional[str] = Header(default=None)) -> d
 async def current_user(authorization: Optional[str] = Header(default=None)) -> dict:
     """Usuario activo: pendientes y desactivados reciben 403 con `code` (`account_pending` / `account_disabled`)."""
     user = await _session_user(authorization)
+    if user["status"] == pages_store.NOT_REGISTERED:
+        raise HTTPException(status_code=403, detail={"code": "account_not_registered", "message": "Tu cuenta no está dada de alta: pide al administrador que te añada"})
     if user["status"] == "pendiente":
         raise HTTPException(status_code=403, detail={"code": "account_pending", "message": "Tu acceso está pendiente de aprobación"})
     if user["status"] != "activo":
@@ -247,12 +249,15 @@ async def admin_user(user: dict = Depends(current_user)) -> dict:
 
 
 def _public_user(u: dict) -> dict:
-    return {k: u[k] for k in ("email", "name", "picture", "role", "status", "roles", "sections")}
+    out = {k: u[k] for k in ("email", "name", "picture", "role", "status", "roles", "sections")}
+    if "admins" in u:
+        out["admins"] = u["admins"]  # solo en `no_registrado`: correos de contacto de los admins activos, nada más
+    return out
 
 
 @app.get("/me")
 def me(user: dict = Depends(session_user)):
-    """Siempre responde (también a pendientes y desactivados) para que el frontend muestre su pantalla de espera."""
+    """Siempre responde (también a pendientes, desactivados y no registrados) para que el frontend muestre su pantalla de espera."""
     return _public_user(user)
 
 
@@ -383,6 +388,29 @@ def list_users(status: Optional[str] = Query(None), user: dict = Depends(admin_u
 @app.get("/users/audit")
 def users_audit(limit: int = Query(200, ge=1, le=1000), email: Optional[str] = Query(None), user: dict = Depends(admin_user)):
     return {"audit": PAGES.user_audit(limit, email)}
+
+
+class UsersAdd(BaseModel):
+    emails: List[str]
+    role: str = "redactor"
+    sections: Optional[List[str]] = None
+
+
+@app.post("/users")
+def add_users(body: UsersAdd, user: dict = Depends(admin_user)):
+    try:
+        return PAGES.add_users(user["email"], body.emails, body.role, body.sections)
+    except pages_store.StoreError as e:
+        _raise(e)
+
+
+@app.delete("/users/{email}")
+def delete_user(email: str, user: dict = Depends(admin_user)):
+    try:
+        PAGES.delete_user(user["email"], email)
+    except pages_store.StoreError as e:
+        _raise(e)
+    return {"deleted": email.strip().lower()}
 
 
 @app.patch("/users/{email}")

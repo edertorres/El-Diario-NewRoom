@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Users, Loader2, AlertCircle, ArrowLeft, User as UserIcon, History } from 'lucide-react';
-import { usersApi, type AppUser, type AuditEntry } from '../services/usersApi';
+import { Users, Loader2, AlertCircle, ArrowLeft, User as UserIcon, History, UserPlus } from 'lucide-react';
+import { usersApi, type AddUsersResult, type AppUser, type AuditEntry } from '../services/usersApi';
 import type { UserRole, UserStatus } from '../services/pagesApi';
 
 interface Props {
@@ -22,6 +22,68 @@ const fmt = (t: number | null | undefined): string =>
 
 const sectionsToText = (s: string[]) => s.join(', ');
 const textToSections = (t: string) => t.split(',').map(x => x.trim()).filter(Boolean);
+/** Correos pegados por línea, coma, punto y coma o espacio. */
+const textToEmails = (t: string) => t.split(/[\s,;]+/).map(x => x.trim()).filter(Boolean);
+
+const AddUsers: React.FC<{ onDone: () => Promise<void>; onClose: () => void }> = ({ onDone, onClose }) => {
+  const [text, setText] = useState('');
+  const [role, setRole] = useState<UserRole>('redactor');
+  const [sections, setSections] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<AddUsersResult | null>(null);
+  const count = textToEmails(text).length;
+  const submit = async () => {
+    setBusy(true); setError(null);
+    try {
+      setResult(await usersApi.add(textToEmails(text), role, textToSections(sections)));
+      await onDone();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'No se pudo dar de alta');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="bg-white border border-indigo-200 rounded-lg p-4 mb-4 space-y-3" data-testid="add-users">
+      <h3 className="font-bold text-gray-900 text-sm">Añadir usuarios</h3>
+      {result ? (
+        <div className="space-y-1 text-sm" data-testid="add-users-result">
+          <p className="text-emerald-700" data-testid="add-created">Creados ({result.created.length}){result.created.length > 0 && `: ${result.created.map(u => u.email).join(', ')}`}</p>
+          <p className="text-gray-600" data-testid="add-existing">Ya existían ({result.existing.length}){result.existing.length > 0 && `: ${result.existing.join(', ')}`}</p>
+          <p className={result.invalid.length > 0 ? 'text-red-600' : 'text-gray-600'} data-testid="add-invalid">Inválidos ({result.invalid.length}){result.invalid.length > 0 && `: ${result.invalid.join(', ')}`}</p>
+          <div className="flex gap-2 pt-2">
+            <button onClick={() => { setResult(null); setText(result.invalid.join('\n')); }} data-testid="add-more" className="px-3 py-1.5 rounded-md border border-gray-300 text-gray-700 text-xs font-semibold hover:bg-gray-50">Añadir más</button>
+            <button onClick={onClose} data-testid="add-close" className="px-3 py-1.5 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold">Cerrar</button>
+          </div>
+        </div>
+      ) : (
+        <>
+          <textarea value={text} onChange={e => setText(e.target.value)} rows={4} data-testid="add-emails" aria-label="Correos a añadir"
+            placeholder="Pega los correos, uno por línea o separados por coma o punto y coma"
+            className="w-full text-sm border border-gray-200 rounded-md px-2 py-1.5 focus:outline-none focus:ring-1 focus:ring-indigo-400" />
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="text-xs text-gray-600 flex items-center gap-2">Rol
+              <select value={role} onChange={e => setRole(e.target.value as UserRole)} data-testid="add-role" className="text-sm border border-gray-200 rounded-md px-2 py-1 capitalize">
+                {ROLES.map(r => <option key={r} value={r}>{r}</option>)}
+              </select>
+            </label>
+            <input value={sections} onChange={e => setSections(e.target.value)} data-testid="add-sections" aria-label="Secciones (opcional)" placeholder="Secciones (opcional): Deportes, Política"
+              className="flex-1 min-w-48 text-xs border border-gray-200 rounded-md px-2 py-1.5 focus:outline-none focus:ring-1 focus:ring-indigo-400" />
+          </div>
+          {error && <div className="bg-red-50 text-red-600 text-xs p-2 rounded-md" data-testid="add-error">{error}</div>}
+          <div className="flex gap-2">
+            <button disabled={busy || count === 0} onClick={() => void submit()} data-testid="add-confirm"
+              className="px-3 py-1.5 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold disabled:opacity-50 flex items-center gap-1.5">
+              {busy && <Loader2 className="animate-spin" size={12} />} Añadir{count > 0 ? ` (${count})` : ''}
+            </button>
+            <button onClick={onClose} data-testid="add-cancel" className="px-3 py-1.5 rounded-md border border-gray-300 text-gray-700 text-xs font-semibold hover:bg-gray-50">Cancelar</button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+};
 
 const SectionsInput: React.FC<{ user: AppUser; disabled: boolean; onSave: (s: string[]) => void }> = ({ user, disabled, onSave }) => {
   const [text, setText] = useState(sectionsToText(user.sections));
@@ -45,7 +107,7 @@ const SectionsInput: React.FC<{ user: AppUser; disabled: boolean; onSave: (s: st
   );
 };
 
-/** Pantalla "Usuarios" (solo admin): aprobar, cambiar rol, desactivar o reactivar, secciones y registro de cambios. */
+/** Pantalla "Usuarios" (solo admin): dar de alta, quitar a quien no ha entrado, aprobar los pendientes antiguos, cambiar rol, desactivar o reactivar, secciones y registro de cambios. */
 const UsersAdmin: React.FC<Props> = ({ selfEmail, onClose, onPending }) => {
   const [users, setUsers] = useState<AppUser[]>([]);
   const [audit, setAudit] = useState<AuditEntry[]>([]);
@@ -53,6 +115,7 @@ const UsersAdmin: React.FC<Props> = ({ selfEmail, onClose, onPending }) => {
   const [loading, setLoading] = useState(true);
   const [busyEmail, setBusyEmail] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [adding, setAdding] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -87,6 +150,19 @@ const UsersAdmin: React.FC<Props> = ({ selfEmail, onClose, onPending }) => {
     }
   };
 
+  const remove = async (u: AppUser) => {
+    if (!window.confirm(`¿Quitar a ${u.email}? Nunca ha entrado; se borra de la lista.`)) return;
+    setBusyEmail(u.email);
+    try {
+      await usersApi.remove(u.email);
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'No se pudo quitar al usuario');
+    } finally {
+      setBusyEmail(null);
+    }
+  };
+
   const shown = tab === 'registro' ? [] : users.filter(u => u.status === tab);
   const nameOf = (email: string) => users.find(u => u.email === email)?.name ?? email;
 
@@ -97,7 +173,11 @@ const UsersAdmin: React.FC<Props> = ({ selfEmail, onClose, onPending }) => {
           <ArrowLeft size={16} /> Volver
         </button>
         <h2 className="text-xl font-bold text-gray-900 flex items-center gap-2"><Users size={20} className="text-indigo-600" /> Usuarios</h2>
+        <button onClick={() => setAdding(a => !a)} data-testid="users-add" className="ml-auto flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold">
+          <UserPlus size={15} /> Añadir usuarios
+        </button>
       </div>
+      {adding && <AddUsers onDone={load} onClose={() => setAdding(false)} />}
       {error && <div className="mb-3 bg-red-50 text-red-600 text-sm p-2 rounded-lg flex items-center gap-2" data-testid="users-error"><AlertCircle size={14} />{error}</div>}
       <div className="flex gap-1 border-b border-gray-200 mb-4" role="tablist">
         {TABS.map(t => (
@@ -155,7 +235,7 @@ const UsersAdmin: React.FC<Props> = ({ selfEmail, onClose, onPending }) => {
                     <div className="text-xs text-gray-500 truncate">{u.email}</div>
                   </div>
                   <div className="text-xs text-gray-500 text-right shrink-0">
-                    <div data-testid={`last-access-${u.email}`}>Último acceso: {fmt(u.last_access)}</div>
+                    <div data-testid={`last-access-${u.email}`}>{u.last_access ? `Último acceso: ${fmt(u.last_access)}` : 'aún no ha entrado'}</div>
                     {u.approved_by && <div>Aprobado por {u.approved_by === 'sistema' ? 'sistema' : nameOf(u.approved_by)}</div>}
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
@@ -182,6 +262,10 @@ const UsersAdmin: React.FC<Props> = ({ selfEmail, onClose, onPending }) => {
                     {u.status === 'desactivado' && (
                       <button disabled={busy} onClick={() => void change(u, { status: 'activo' })} data-testid={`reactivate-${u.email}`}
                         className="px-2.5 py-1 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold disabled:opacity-50">Reactivar como {u.role}</button>
+                    )}
+                    {!u.last_access && (
+                      <button disabled={busy || self} onClick={() => void remove(u)} data-testid={`remove-${u.email}`} title="Nunca ha entrado: se puede quitar (por ejemplo, un correo mal escrito)"
+                        className="px-2.5 py-1 rounded-md border border-gray-300 text-gray-700 hover:bg-gray-50 text-xs font-semibold disabled:opacity-40">Quitar</button>
                     )}
                     {busy && <Loader2 className="animate-spin text-gray-400" size={14} />}
                   </div>

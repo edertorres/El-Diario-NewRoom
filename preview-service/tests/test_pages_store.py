@@ -90,10 +90,10 @@ def test_correo_sin_verificar_401(client):
     assert client.get(f"/pages/{KEY}", headers=H("tok-sinverificar")).status_code == 401
 
 
-def test_dominio_de_confianza_y_pendientes(client, monkeypatch):
+def test_dominio_de_confianza_y_no_registrado(client, monkeypatch):
     assert client.get(f"/pages/{KEY}", headers=ANA).status_code == 200
     r = client.get(f"/pages/{KEY}", headers=H("tok-ajeno"))
-    assert r.status_code == 403 and r.json()["detail"]["code"] == "account_pending"
+    assert r.status_code == 403 and r.json()["detail"]["code"] == "account_not_registered"
 
 
 def test_pagina_inexistente_y_creacion(client):

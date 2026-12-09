@@ -7,7 +7,7 @@ import {
 
 const enc = encodeURIComponent;
 
-/** Se dispara cuando el servidor responde 403 por cuenta pendiente o desactivada. */
+/** Se dispara cuando el servidor responde 403 por cuenta pendiente, desactivada o no registrada. */
 export const ACCESS_CHANGED_EVENT = 'idml-access-changed';
 
 export async function request(method: string, path: string, opts: { json?: unknown; form?: FormData; keepalive?: boolean } = {}): Promise<Response> {
@@ -26,7 +26,7 @@ export async function request(method: string, path: string, opts: { json?: unkno
     if (!resp.ok) {
         let detail: any;
         try { detail = (await resp.json())?.detail; } catch { /* sin cuerpo JSON */ }
-        if (resp.status === 403 && (detail?.code === 'account_pending' || detail?.code === 'account_disabled') && typeof window !== 'undefined') {
+        if (resp.status === 403 && (detail?.code === 'account_pending' || detail?.code === 'account_disabled' || detail?.code === 'account_not_registered') && typeof window !== 'undefined') {
             window.dispatchEvent(new CustomEvent(ACCESS_CHANGED_EVENT)); // la sesión perdió el acceso a mitad de uso: la app vuelve a leer /me
         }
         const msg = typeof detail === 'string' ? detail : detail?.message ?? `Error ${resp.status} del servidor`;
@@ -61,9 +61,13 @@ export const pagesApi: PagesApi & {
 
 export type UserRole = 'redactor' | 'maquetador' | 'admin';
 export type UserStatus = 'pendiente' | 'activo' | 'desactivado';
+/** Lo que ve `/me`: además de los estados guardados, `no_registrado` (entró con Google sin que un admin lo diera de alta; no existe en la tabla). */
+export type AccessStatus = UserStatus | 'no_registrado';
 
 /** Quién es y qué puede hacer, según el servidor. `roles` incluye los inferiores (admin = redactor + maquetador + admin) y va vacío si la cuenta no está activa. */
-export interface Me { email: string; name: string; picture?: string | null; role: UserRole; status: UserStatus; roles: UserRole[]; sections: string[] }
+export interface Me { email: string; name: string; picture?: string | null; role: UserRole; status: AccessStatus; roles: UserRole[]; sections: string[];
+    /** Solo con `no_registrado`: correos de los administradores activos, a quien pedir el alta. */
+    admins?: string[] }
 
 export interface PageSummary {
     key: string;

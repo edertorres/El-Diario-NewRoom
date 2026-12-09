@@ -1,7 +1,8 @@
 /** Cliente de la administración de usuarios (`preview-service`: /users, /users/{email}, /users/audit; solo admin). */
 import { request, type Me, type UserRole, type UserStatus } from './pagesApi';
 
-export interface AppUser extends Me {
+export interface AppUser extends Omit<Me, 'status' | 'admins'> {
+    status: UserStatus;
     created_at: number;
     approved_at: number | null;
     approved_by: string | null;
@@ -10,7 +11,16 @@ export interface AppUser extends Me {
 export interface AuditEntry { id: number; at: number; actor: string; target: string; field: string; old: string | null; new: string | null }
 export interface UserPatch { role?: UserRole; status?: UserStatus; sections?: string[] }
 
+export interface AddUsersResult { created: AppUser[]; existing: string[]; invalid: string[] }
+
 export const usersApi = {
+    /** Alta por el admin: `emails` ya separados; el servidor normaliza, valida y descarta duplicados. */
+    async add(emails: string[], role: UserRole, sections: string[]): Promise<AddUsersResult> {
+        return (await request('POST', '/users', { json: { emails, role, sections } })).json();
+    },
+    async remove(email: string): Promise<void> {
+        await request('DELETE', `/users/${encodeURIComponent(email)}`);
+    },
     async list(status?: UserStatus): Promise<{ users: AppUser[]; pending: number }> {
         return (await request('GET', `/users${status ? `?status=${status}` : ''}`)).json();
     },

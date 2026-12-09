@@ -166,6 +166,9 @@ ROLES = ("redactor", "maquetador", "admin")
 STATUSES = ("pendiente", "activo", "desactivado")
 SYSTEM = "sistema"
 MAX_SECTIONS = 60
+MAX_BULK_USERS = 200
+NOT_REGISTERED = "no_registrado"  # estado que ve quien entra con Google sin que el admin lo haya dado de alta (no se guarda en la tabla)
+_EMAIL_RE = re.compile(r"^[^@\s,;<>()\[\]\\\"]+@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,}$")
 
 
 def role_rank(role: Optional[str]) -> int:
@@ -555,10 +558,12 @@ class PageStore:
 
     def sign_in(self, email: str, name: str, picture: Optional[str], *, trusted_domains: List[str] = (), admin_emails: List[str] = (),
                 import_emails: List[str] = (), import_maquetadores: List[str] = (), touch_after: float = 60.0) -> dict:
-        """Alta automática en el primer acceso con un token válido y devuelve el usuario con su rol y estado actuales.
+        """Devuelve el usuario con su rol y estado actuales; da de alta solo a los correos de confianza.
 
         - Con la tabla vacía (una sola vez) se importan las listas antiguas: `import_emails` activos redactores y `import_maquetadores` activos maquetadores.
-        - `admin_emails`: activo y admin, también si ya existía. Dominio de confianza: activo y redactor. El resto: pendiente.
+        - `admin_emails`: activo y admin, también si ya existía. Dominio de confianza: activo y redactor.
+        - Cualquier otro correo que no esté en la tabla NO se crea: devuelve estado `no_registrado` con los correos de los admins activos
+          (`admins`) para que sepa a quién pedir el alta. Los `pendiente` que ya existían se conservan.
         El último acceso se escribe como mucho una vez por `touch_after` segundos (la lectura de cada petición no escribe).
         """
         email = email.strip().lower()
@@ -570,6 +575,8 @@ class PageStore:
         with self._read() as conn:
             r = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
             flag = conn.execute("SELECT v FROM meta WHERE k = 'users_imported'").fetchone()
+        if r is None and flag is not None and not trusted and not is_admin:
+            return self._not_registered(email, name, picture)
         if (r is not None and flag is not None and not (is_admin and (r["role"] != "admin" or r["status"] != "activo"))
                 and r["name"] == name and r["picture"] == picture and r["last_access"] is not None and now - r["last_access"] < touch_after):
             return self._user_dict(r)
@@ -587,10 +594,12 @@ class PageStore:
                                 "ON CONFLICT(email) DO UPDATE SET role = excluded.role", (e, None, role, "activo", now, now, SYSTEM))
                             self._audit(conn, SYSTEM, e, "importación", None, f"activo/{role}", now)
             r = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
-            if r is None:
-                role, status = ("admin", "activo") if is_admin else ("redactor", "activo" if trusted else "pendiente")
+            if r is None and not (trusted or is_admin):
+                pass  # no registrado: no se crea (la respuesta se arma al salir)
+            elif r is None:
+                role, status = ("admin", "activo") if is_admin else ("redactor", "activo")
                 conn.execute("INSERT INTO users (email, name, picture, role, status, created_at, approved_at, approved_by, last_access) VALUES (?,?,?,?,?,?,?,?,?)",
-                             (email, name, picture, role, status, now, now if status == "activo" else None, SYSTEM if status == "activo" else None, now))
+                             (email, name, picture, role, status, now, now, SYSTEM, now))
                 self._audit(conn, SYSTEM, email, "alta", None, f"{status}/{role}", now)
             else:
                 role, status = r["role"], r["status"]
@@ -603,7 +612,14 @@ class PageStore:
                     conn.execute("UPDATE users SET role = ?, status = ?, approved_at = ?, approved_by = ? WHERE email = ?", (role, status, now, SYSTEM, email))
                 conn.execute("UPDATE users SET name = ?, picture = ?, last_access = ? WHERE email = ?", (name, picture, now, email))
             row = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
-        return self._user_dict(row)
+        return self._user_dict(row) if row is not None else self._not_registered(email, name, picture)
+
+    def _not_registered(self, email: str, name: str, picture: Optional[str]) -> dict:
+        with self._read() as conn:
+            admins = [r["email"] for r in conn.execute(
+                "SELECT email FROM users WHERE role = 'admin' AND status = 'activo' ORDER BY email").fetchall()]
+        return {"email": email, "name": name, "picture": picture, "role": "redactor", "status": NOT_REGISTERED, "roles": [], "sections": [],
+                "created_at": None, "approved_at": None, "approved_by": None, "last_access": None, "admins": admins}
 
     def get_user(self, email: str) -> Optional[dict]:
         with self._read() as conn:
@@ -656,6 +672,60 @@ class PageStore:
                     self._audit(conn, actor, email, "secciones", ", ".join(old), ", ".join(new_sections), now)
             row = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
         return self._user_dict(row)
+
+    @staticmethod
+    def parse_emails(raw: Any) -> List[str]:
+        """Separa por saltos de línea, comas, punto y coma o espacios; conserva el orden y no filtra nada (la validación va aparte)."""
+        items = [raw] if isinstance(raw, str) else list(raw or [])
+        return [p.strip().lower() for it in items for p in re.split(r"[\s,;]+", str(it)) if p.strip()]
+
+    def add_users(self, actor: str, emails: Any, role: str = "redactor", sections: Any = None) -> dict:
+        """Alta de varios usuarios por el admin: `activo`, con el rol y las secciones dadas y sin `last_access` (aún no han entrado).
+
+        Devuelve `{"created": [...], "existing": [...], "invalid": [...]}`; los duplicados de la entrada se descartan y los que ya existen no se tocan."""
+        actor = actor.strip().lower()
+        if role not in ROLES:
+            raise BadRequest(f"Rol no válido: {role}")
+        secs = norm_sections(sections) if sections else []
+        parsed = list(dict.fromkeys(self.parse_emails(emails)))
+        if not parsed:
+            raise BadRequest("Indica al menos un correo")
+        if len(parsed) > MAX_BULK_USERS:
+            raise BadRequest(f"Máximo {MAX_BULK_USERS} correos por vez")
+        invalid = [e for e in parsed if not _EMAIL_RE.match(e)]
+        now = _now()
+        created: List[dict] = []
+        existing: List[str] = []
+        with self._tx() as conn:
+            for e in parsed:
+                if e in invalid:
+                    continue
+                if conn.execute("SELECT 1 FROM users WHERE email = ?", (e,)).fetchone():
+                    existing.append(e)
+                    continue
+                conn.execute("INSERT INTO users (email, name, role, status, sections, created_at, approved_at, approved_by) VALUES (?,?,?,?,?,?,?,?)",
+                             (e, None, role, "activo", json.dumps(secs, ensure_ascii=False) if secs else None, now, now, actor))
+                self._audit(conn, actor, e, "alta", None, f"activo/{role}", now)
+                if secs:
+                    self._audit(conn, actor, e, "secciones", None, ", ".join(secs), now)
+                created.append(self._user_dict(conn.execute("SELECT * FROM users WHERE email = ?", (e,)).fetchone()))
+        return {"created": created, "existing": existing, "invalid": invalid}
+
+    def delete_user(self, actor: str, email: str) -> None:
+        """Quita a alguien que nunca ha entrado (corregir un correo mal escrito). A quien ya entró se le desactiva, no se le borra."""
+        email, actor = email.strip().lower(), actor.strip().lower()
+        now = _now()
+        with self._tx() as conn:
+            r = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+            if r is None:
+                raise NotFound("Ese usuario no existe")
+            if r["last_access"] is not None:
+                raise Conflict("Ese usuario ya entró en la app: desactívalo en lugar de quitarlo", code="has_entered")
+            if r["role"] == "admin" and r["status"] == "activo":
+                if conn.execute("SELECT COUNT(*) FROM users WHERE role = 'admin' AND status = 'activo' AND email <> ?", (email,)).fetchone()[0] == 0:
+                    raise Conflict("Debe quedar al menos un administrador activo", code="last_admin")
+            conn.execute("DELETE FROM users WHERE email = ?", (email,))
+            self._audit(conn, actor, email, "baja", f"{r['status']}/{r['role']}", None, now)
 
     def user_audit(self, limit: int = 200, target: Optional[str] = None) -> List[dict]:
         with self._read() as conn:

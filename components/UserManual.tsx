@@ -379,8 +379,9 @@ export const UserManual: React.FC<UserManualProps> = ({ isOpen, onClose }) => {
               <Users className="text-indigo-600" /> Usuarios y roles
             </h3>
             <p className="text-gray-600 leading-relaxed">
-              El acceso se gestiona desde la propia app. La primera vez que alguien inicia sesión con Google se crea su usuario: si su correo es de un dominio de confianza entra
-              directamente como <strong>redactor</strong>; si no, queda <strong>pendiente</strong> y verá «Tu acceso está pendiente de aprobación» hasta que un administrador lo apruebe.
+              El acceso se gestiona desde la propia app y <strong>solo entra quien un administrador dio de alta</strong>. Si alguien inicia sesión con Google con un correo que no está en la lista
+              verá «No tienes acceso a la redacción» con los correos de los administradores, y no se crea ninguna cuenta. Únicas excepciones: los correos de administrador de arranque
+              (<code>ADMIN_EMAILS</code>) y, si se configuró, los dominios de confianza (<code>ALLOWED_EMAIL_DOMAINS</code>, entran como <strong>redactor</strong>).
             </p>
             <div className="bg-indigo-50 border-l-4 border-indigo-500 p-4 rounded-r-lg">
               <h4 className="font-bold text-indigo-900 mb-2">Roles (cada uno incluye los anteriores)</h4>
@@ -393,17 +394,21 @@ export const UserManual: React.FC<UserManualProps> = ({ isOpen, onClose }) => {
             <div className="bg-gray-50 border border-gray-200 p-4 rounded-lg">
               <h4 className="font-bold text-gray-900 mb-2">Si eres administrador</h4>
               <ol className="list-decimal list-inside space-y-2 text-gray-700 text-sm">
-                <li>Pulsa <strong>Usuarios</strong> en la cabecera (el número naranja son las solicitudes pendientes).</li>
-                <li><strong>Pendientes</strong>: aprueba con un clic eligiendo el rol (<em>redactor</em>, <em>maquetador</em> o <em>admin</em>).</li>
+                <li>Pulsa <strong>Usuarios</strong> en la cabecera.</li>
+                <li><strong>Añadir usuarios</strong>: pega los correos (uno por línea, o separados por coma o punto y coma), elige el rol (<em>redactor</em>, <em>maquetador</em> o <em>admin</em>) y, si quieres, las secciones.
+                  Al confirmar verás cuántos se crearon, cuáles ya existían y cuáles no eran correos válidos. Entran directamente, sin aprobación.</li>
+                <li><strong>Quitar</strong>: quien aún no ha entrado («aún no ha entrado») se puede quitar, por ejemplo si escribiste mal el correo. A quien ya entró no se le borra: se le desactiva.</li>
+                <li><strong>Pendientes</strong>: solo quedan las solicitudes anteriores a este sistema; apruébalas eligiendo el rol. Ya no se crean pendientes nuevos.</li>
                 <li><strong>Activos</strong>: cambia el rol en el desplegable o <em>Desactivar</em>. <strong>Desactivados</strong>: <em>Reactivar</em>. Los cambios valen al instante.</li>
                 <li><strong>Secciones</strong> (opcional): escribe las secciones de cada persona separadas por comas (<code>Deportes, Política</code>). En el planillo sus páginas salen primero y resaltadas como «tu sección»; las demás siguen visibles.</li>
-                <li><strong>Registro de cambios</strong>: quién cambió qué y cuándo, incluidas las altas automáticas.</li>
+                <li><strong>Registro de cambios</strong>: quién cambió qué y cuándo, incluidas las altas y las bajas.</li>
                 <li>No puedes quitarte el rol de administrador ni desactivarte, y siempre debe quedar al menos un administrador activo.</li>
               </ol>
             </div>
             <div className="flex items-start gap-3 bg-amber-50 p-4 rounded-lg text-amber-800 text-sm">
               <Info className="shrink-0" size={18} />
-              <p>Si estás pendiente o te desactivaron, pulsa <strong>Volver a comprobar</strong> cuando un administrador te avise: no hace falta cerrar sesión.</p>
+              <p>Si no tienes acceso, estás pendiente o te desactivaron, pulsa <strong>Volver a comprobar</strong> cuando un administrador te avise: no hace falta cerrar sesión. Si entraste con una cuenta equivocada, usa <strong>Cerrar sesión / Entrar con otra cuenta</strong>.</p>
+              <p className="mt-2">Puesta en marcha (quien instala la app): basta con <code>ADMIN_EMAILS</code> en Coolify; el resto de cuentas se dan de alta desde esta pantalla. <code>ALLOWED_EMAILS</code> y <code>MAQUETADOR_EMAILS</code> son opcionales y solo sirven para la importación inicial.</p>
             </div>
           </div>
         );
