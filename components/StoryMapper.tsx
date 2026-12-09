@@ -19,6 +19,8 @@ import { WordCountIndicator } from './WordCountIndicator';
 import { PreviewModal } from './PreviewModal';
 import { PageCanvas, CurrentCount } from './PageCanvas';
 import { analyzeIdml, convertIdmlToDesigncraft } from '../services/previewApi';
+import type { PageSync } from '../services/pageSync';
+import { pagesApi } from '../services/pagesApi';
 import LogViewer from './LogViewer';
 import { logService } from '../services/logService';
 import { normalizeTag, parseBatchText, duplicateBatchLabels } from '../utils/tagUtils';
@@ -74,6 +76,10 @@ interface Props {
   /** Abrir directamente "Escribir en la página" al montar (tras cargar una plantilla), si tiene marcos editables. */
   autoOpenWrite?: boolean;
   /** Página abierta desde una carpeta de la edición: folio rellenado y exportación directa a esa carpeta con sufijo `_final`. */
+  /** La página vive en el servidor: textos, ajustes y fotos se guardan solos y se comparten (bloqueo por nota). */
+  pageSync?: PageSync | null;
+  /** Fotos de la página que ya están en el servidor (se descargaron al abrir). */
+  initialImages?: UploadedImage[];
   pageContext?: { key: string; folderId: string; folderPath: string; folio: FolioForm; names: { idml: string; designcraft: string } } | null;
   /** Etiquetas de las fotos asignadas (para informar de las que quedan sin marco al actualizar la maquetación). */
   onPhotoLabels?: (labels: string[]) => void;
@@ -109,7 +115,7 @@ const naturalSort = (a: string, b: string): number => {
   return 0;
 };
 
-const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFolderId, batchText, setBatchText, templateName, templateCategory, onResetTemplate, autoOpenWrite, pageContext, onPhotoLabels }) => {
+const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFolderId, batchText, setBatchText, templateName, templateCategory, onResetTemplate, autoOpenWrite, pageContext, onPhotoLabels, pageSync, initialImages }) => {
   const [selectedStoryId, setSelectedStoryId] = useState<string | null>(null);
   const [editedContent, setEditedContent] = useState<string>("");
   const [isProcessing, setIsProcessing] = useState(false);
@@ -178,9 +184,59 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
   }, [setBatchText]);
   const handlePageTextsChange = writeBlocks;
 
+  // ── Página en el servidor (PageSync) ────────────────────────────────────────
+  // Lo escrito (en la página, en Monaco, por inyección...) acaba en `batchText`: cada nota cambiada se guarda sola.
+  // Una etiqueta que desaparece del texto no se borra en el servidor (podría ser un renombrado a medias).
+  useEffect(() => {
+    if (!pageSync) return;
+    for (const [label, text] of Object.entries(parseBatchText(batchText))) pageSync.setText(label, text);
+  }, [pageSync, batchText]);
+  // Textos y ajustes que llegan de otra persona
+  useEffect(() => {
+    if (!pageSync) return;
+    return pageSync.onRemote(items => {
+      writeBlocks(Object.fromEntries(items.map(i => [i.label, i.text])));
+      const fits: Record<string, any> = idmlEngine.getCopyfits();
+      let changed = false;
+      for (const it of items) {
+        if (it.fit) { fits[it.label] = it.fit; changed = true; } else if (it.label in fits) { delete fits[it.label]; changed = true; }
+      }
+      if (changed) idmlEngine.setCopyfits(fits, { silent: true });
+    });
+  }, [pageSync, writeBlocks]);
+  // "Ajustar": los ajustes vigentes viajan con la nota
+  useEffect(() => {
+    if (!pageSync) return;
+    idmlEngine.setFitsObserver(fits => pageSync.syncFits(fits as any));
+    return () => idmlEngine.setFitsObserver(null);
+  }, [pageSync]);
+
   // Estados para imágenes independientes
-  const [uploadedImages, setUploadedImages] = useState<UploadedImage[]>([]);
+  const [uploadedImages, setUploadedImages] = useState<UploadedImage[]>(() => initialImages ?? []);
   useEffect(() => { onPhotoLabels?.(uploadedImages.map(i => i.customName)); }, [uploadedImages]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Fotos de la página: se suben al servidor al asignarlas y se quitan al quitarlas
+  useEffect(() => {
+    if (!pageSync) return;
+    void pageSync.syncImages(new Map(uploadedImages.map(i => [normalizeTag(i.customName), i.file] as [string, File])));
+  }, [pageSync, uploadedImages]);
+  // Fotos que otra persona subió o quitó
+  useEffect(() => {
+    if (!pageSync) return;
+    return pageSync.onImages(({ changed, removed }) => {
+      for (const r of changed) {
+        void pagesApi.downloadImage(pageSync.key, r.label).then(blob => {
+          const file = new File([blob], r.filename, { type: r.mime || blob.type });
+          pageSync.adoptImage(r.label, file, r.sha256);
+          setUploadedImages(prev => {
+            const old = prev.find(i => normalizeTag(i.customName) === r.label);
+            if (old?.preview) URL.revokeObjectURL(old.preview);
+            return [...prev.filter(i => normalizeTag(i.customName) !== r.label), { file, customName: r.label, id: `srv-${r.sha256.slice(0, 12)}-${r.label}`, preview: URL.createObjectURL(file) }];
+          });
+        }).catch(() => pageSync.forgetImage(r.label));
+      }
+      if (removed.length) setUploadedImages(prev => prev.filter(i => !removed.includes(normalizeTag(i.customName))));
+    });
+  }, [pageSync]);
   const [isDragging, setIsDragging] = useState(false);
   const [uploadingImagesProgress, setUploadingImagesProgress] = useState<{ current: number, total: number } | null>(null);
   const [draggedImageId, setDraggedImageId] = useState<string | null>(null);
@@ -387,6 +443,16 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
         setFolio(folioForm);
         idmlEngine.setFolio(folioFormToValues(folioForm));
 
+        // Página en el servidor: lo propio se guarda y se trae lo ajeno; se exporta todo lo de la página, no solo lo de este navegador
+        if (pageSync) {
+          const stop = (error: string) => setUploadProgress({ isVisible: true, status: 'error', idmlFile: null, images: [], folderPath: folderPath || null, error });
+          await pageSync.flush();
+          const incoming = await pageSync.poll();
+          if (pageSync.getConflicts().length > 0) { stop('Hay notas con un choque de versión sin resolver. Resuélvelo en la barra de la página y vuelve a enviar.'); return; }
+          if (pageSync.hasPending) { stop('Hay cambios que aún no se guardaron en el servidor (¿sin conexión?). Vuelve a intentarlo cuando aparezca "Guardado".'); return; }
+          if (incoming > 0) { stop('Llegaron cambios de otra persona mientras enviabas. Revísalos en la página y vuelve a enviar.'); return; }
+        }
+
         // Notas con "Ajustar" desactualizado (texto editado después): se avisa; el redactor decide
         let doRefit = false;
         const staleLabels = staleNoteLabels(idmlEngine.getCopyfits(), previewStories);
@@ -548,13 +614,18 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
             console.error('[Log] Error al registrar log en SQLite:', logError);
           }
 
-          // Limpiar imágenes después de subir exitosamente
-          uploadedImages.forEach(img => {
-            if (img.preview) {
-              URL.revokeObjectURL(img.preview);
-            }
-          });
-          setUploadedImages([]);
+          // Página en el servidor: queda marcada como enviada (las fotos son de la página y se quedan)
+          if (pageSync) {
+            try { await pageSync.markSent(); } catch (sentError: any) { console.error('[Páginas] No se pudo marcar como enviada:', sentError); }
+          } else {
+            // Limpiar imágenes después de subir exitosamente
+            uploadedImages.forEach(img => {
+              if (img.preview) {
+                URL.revokeObjectURL(img.preview);
+              }
+            });
+            setUploadedImages([]);
+          }
         } catch (error: any) {
           console.error('Error al guardar en Drive:', error);
 
@@ -1467,7 +1538,7 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
                         </>
                       ) : (
                         <>
-                          {isUploading ? <Loader2 className="animate-spin" size={14} /> : <Upload size={14} />} Enviar a Drive
+                          {isUploading ? <Loader2 className="animate-spin" size={14} /> : <Upload size={14} />} {pageContext ? 'Enviar a diagramación' : 'Enviar a Drive'}
                         </>
                       )}
                       {uploadedImages.length > 0 && (
@@ -1946,6 +2017,7 @@ const StoryMapper: React.FC<Props> = ({ stories, setStories, spreads, imagesFold
         placeholders={placeholders}
         forcedBreakLabels={forcedBreaks}
         focusRequest={focusRequest}
+        collab={pageSync ?? undefined}
         onAssignImage={assignPhotoToLabel}
         onRemoveImage={unassignPhotoFromLabel}
         aiConfig={aiConfig}

@@ -87,7 +87,9 @@ export interface IDMLSpread {
 
 export enum AppMode {
   UPLOAD = 'UPLOAD',
-  MAPPING = 'MAPPING'
+  MAPPING = 'MAPPING',
+  /** Modo maquetador: colocar avisos y mover marcos de una página (solo correos autorizados). */
+  LAYOUT = 'LAYOUT'
 }
 
 export interface DriveFolder {

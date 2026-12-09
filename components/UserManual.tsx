@@ -11,7 +11,8 @@ import {
   ChevronRight,
   Info,
   CheckCircle2,
-  AlertCircle
+  AlertCircle,
+  LayoutTemplate
 } from 'lucide-react';
 
 interface UserManualProps {
@@ -19,7 +20,7 @@ interface UserManualProps {
   onClose: () => void;
 }
 
-type Section = 'preparacion' | 'editor' | 'imagenes' | 'preview' | 'exportacion' | 'edicion';
+type Section = 'preparacion' | 'editor' | 'imagenes' | 'preview' | 'exportacion' | 'edicion' | 'maquetador';
 
 export const UserManual: React.FC<UserManualProps> = ({ isOpen, onClose }) => {
   const [activeSection, setActiveSection] = useState<Section>('preparacion');
@@ -33,6 +34,7 @@ export const UserManual: React.FC<UserManualProps> = ({ isOpen, onClose }) => {
     { id: 'preview', title: '4. Previsualización', icon: <Eye size={18} /> },
     { id: 'exportacion', title: '5. Exportación y Drive', icon: <Download size={18} /> },
     { id: 'edicion', title: '6. Páginas de la edición', icon: <Cloud size={18} /> },
+    { id: 'maquetador', title: '7. Modo maquetador', icon: <LayoutTemplate size={18} /> },
   ];
 
   const renderContent = () => {
@@ -241,7 +243,7 @@ export const UserManual: React.FC<UserManualProps> = ({ isOpen, onClose }) => {
                 </div>
                 <div className="flex items-center gap-2 text-sm text-gray-700">
                   <CheckCircle2 className="text-green-500" size={16} />
-                  <span>El botón <strong>Ajustar</strong> aparece junto a la etiqueta de cada marco de texto de cuerpo (también de una columna) solo cuando el marco lo necesita (sobra texto, falta texto, tiene huecos al pie de columna, o el texto cabe pero deja 1 a 3 líneas libres al pie de la última columna) y aún no está ajustado; no sale en títulos, leyendas, créditos ni folios. Con <strong>Etiquetas</strong> apagado se oculta como el resto de indicadores, salvo en el marco seleccionado. También está en la cabecera de la galera de la nota, junto a <strong>Deshacer ajuste</strong>. No lo confundas con <strong>Reescribir con IA</strong> (también en la barra del marco y en la galera), que reescribe el texto con IA para acortarlo o alargarlo; <strong>Ajustar</strong> solo cambia el texto si aceptas una propuesta de intertítulo o de la IA (el escalón A nunca lo cambia). El ajuste vale para ese texto y esa configuración de «evitar viudas»: se guarda en el navegador para la plantilla (sobrevive a recargar la página y a volver a cargar la misma plantilla) y va dentro del IDML y del .designcraft exportados. Si editas el texto, el último ajuste se mantiene como punto de partida (tracking uniforme y escala en toda la nota; los retoques por párrafo solo en los párrafos que no cambiaron) y la etiqueta y la galera dicen <em>«≈ ajuste anterior»</em>; no se recalcula solo: el botón <strong>Ajustar</strong> se muestra destacado (azul con borde ámbar) mientras el ajuste esté desactualizado o la nota no cuadre (sobra, falta, huecos, viudas), y lo pulsas cuando quieras. Al escribir no se hace ninguna llamada al servidor. Al exportar a Drive o Nextcloud, si hay notas con el ajuste desactualizado se abre un aviso («TEXTO1 tiene un ajuste desactualizado») con tres opciones: <strong>Ajustar ahora y exportar</strong> (ejecuta el escalón A, sin IA, para esas notas y luego exporta, con un resumen al final), <strong>Exportar así</strong> (exporta con el ajuste anterior como aproximación, exactamente lo que ves en el editor) y <strong>Cancelar</strong>. La exportación local no cambia. Si el problema era sobrante y tras ajustar quedan líneas libres, el mensaje es neutro («Queda ~1 línea libre al pie») y no se propone un intertítulo.</span>
+                  <span>El botón <strong>Ajustar</strong> aparece junto a la etiqueta de cada marco de texto de cuerpo (también de una columna) solo cuando el marco lo necesita (sobra texto, falta texto, tiene huecos al pie de columna, o el texto cabe pero deja 1 a 3 líneas libres al pie de la última columna) y aún no está ajustado; no sale en títulos, leyendas, créditos ni folios. Con <strong>Etiquetas</strong> apagado se oculta como el resto de indicadores, salvo en el marco seleccionado. También está en la cabecera de la galera de la nota, junto a <strong>Deshacer ajuste</strong>. No lo confundas con <strong>Reescribir con IA</strong> (también en la barra del marco y en la galera), que reescribe el texto con IA para acortarlo o alargarlo; <strong>Ajustar</strong> solo cambia el texto si aceptas una propuesta de intertítulo o de la IA (el escalón A nunca lo cambia). El ajuste vale para ese texto y esa configuración de «evitar viudas»: se guarda en el navegador para la plantilla (sobrevive a recargar la página y a volver a cargar la misma plantilla); en una página de la edición se guarda en el servidor junto con la nota y lo ve todo el equipo y va dentro del IDML y del .designcraft exportados. Si editas el texto, el último ajuste se mantiene como punto de partida (tracking uniforme y escala en toda la nota; los retoques por párrafo solo en los párrafos que no cambiaron) y la etiqueta y la galera dicen <em>«≈ ajuste anterior»</em>; no se recalcula solo: el botón <strong>Ajustar</strong> se muestra destacado (azul con borde ámbar) mientras el ajuste esté desactualizado o la nota no cuadre (sobra, falta, huecos, viudas), y lo pulsas cuando quieras. Al escribir no se hace ninguna llamada al servidor. Al exportar a Drive o Nextcloud, si hay notas con el ajuste desactualizado se abre un aviso («TEXTO1 tiene un ajuste desactualizado») con tres opciones: <strong>Ajustar ahora y exportar</strong> (ejecuta el escalón A, sin IA, para esas notas y luego exporta, con un resumen al final), <strong>Exportar así</strong> (exporta con el ajuste anterior como aproximación, exactamente lo que ves en el editor) y <strong>Cancelar</strong>. La exportación local no cambia. Si el problema era sobrante y tras ajustar quedan líneas libres, el mensaje es neutro («Queda ~1 línea libre al pie») y no se propone un intertítulo.</span>
                 </div>
                 <div className="flex items-center gap-2 text-sm text-gray-700">
                   <CheckCircle2 className="text-green-500" size={16} />
@@ -296,24 +298,32 @@ export const UserManual: React.FC<UserManualProps> = ({ isOpen, onClose }) => {
             </h3>
             <p className="text-gray-600 leading-relaxed">
               En la unidad compartida hay una carpeta por edición (<code className="bg-gray-100 px-1 rounded">JUEVES_2026-12-03</code>, la fecha puede ir con guiones o guiones bajos) y dentro una carpeta por página (<code className="bg-gray-100 px-1 rounded">07. ES NOTICIA</code>).
-              Con ellas no tienes que buscar la plantilla ni elegir dónde guardar: la app lo hace por ti.
+              Con ellas no tienes que buscar la plantilla ni elegir dónde guardar: la app lo hace por ti. <strong>La página vive en el servidor de la app</strong>: lo que escribe cualquiera (textos, fotos y ajustes) queda guardado solo y se ve igual desde cualquier equipo.
             </p>
             <div className="bg-indigo-50 border-l-4 border-indigo-500 p-4 rounded-r-lg">
               <h4 className="font-bold text-indigo-900 mb-2">Paso a paso</h4>
               <ol className="list-decimal list-inside space-y-2 text-indigo-800 text-sm">
                 <li>Inicia sesión con Google. La pantalla de carga muestra arriba <strong>Abrir plantilla</strong> (Google Drive, archivo local, conversión a .designcraft y demo) y debajo <strong>Elige la edición y la página</strong>.</li>
-                <li>Elige la <strong>edición</strong> en el calendario (los días con carpeta están resaltados; por defecto, la próxima, o pulsa «Próxima edición») y pulsa tu <strong>página</strong>: cada una indica si está sin plantilla, lista para escribir o exportada. Crucigrama, clasificados y la portada falsa paga salen en gris, «fuera de la app».</li>
-                <li>Si el maquetador ya dejó la maquetación en la carpeta (un archivo <code>.designcraft</code> que no termina en <code>_final</code>), se abre sola. Si hay varias, se abre la más reciente y te avisa de las otras.</li>
-                <li>Si la carpeta no tiene maquetación, se abre la galería: elige una plantilla y pulsa <strong>Guardar copia en la carpeta de la página</strong> (queda como <code>07_ES_NOTICIA.designcraft</code>) para que el maquetador la ajuste.</li>
+                <li>Elige la <strong>edición</strong> en el calendario (los días con carpeta están resaltados; por defecto, la próxima, o pulsa «Próxima edición») y pulsa tu <strong>página</strong>: cada una indica su estado: <em>sin empezar</em>, <em>en edición · quién</em>, <em>enviada hh:mm</em> o <em>cambios sin enviar</em>, y la marca <em>con aviso</em> si el maquetador dejó su plantilla. Crucigrama, clasificados y la portada falsa paga salen en gris, «fuera de la app».</li>
+                <li>Si el maquetador ya dejó la maquetación en la carpeta (un archivo <code>.designcraft</code> que no termina en <code>_final</code>), se abre sola y la página queda marcada «con aviso». Si hay varias, se usa la más reciente.</li>
+                <li>Si no hay maquetación, <strong>la primera persona</strong> que abre la página elige una plantilla en la galería; esa elección queda guardada y quien abra la página después ya no tiene que elegir. Los archivos <code>…_final</code> son solo la salida: nunca se abren como plantilla.</li>
                 <li>El <strong>folio</strong> (número de página, sección y fecha) se rellena solo con el nombre de las carpetas.</li>
-                <li>Escribe y ajusta como siempre. <strong>Enviar a Drive</strong> sube directamente a la carpeta de la página, sin pedirte destino: <code>07_ES_NOTICIA_final.idml</code>, <code>07_ES_NOTICIA_final.designcraft</code> y las fotos <code>.jpg</code>. Si hay notas con el ajuste desactualizado se te avisa antes, igual que siempre.</li>
+                <li>Escribe y ajusta como siempre: <strong>se guarda solo</strong> (arriba verás <em>Guardando…</em> y <em>Guardado ✓</em>). Cuando termines, pulsa <strong>Enviar a diagramación</strong>: sube a la carpeta de la página, sin pedirte destino, <code>07_ES_NOTICIA_final.idml</code>, <code>07_ES_NOTICIA_final.designcraft</code> y las fotos, con todo lo que hay en el servidor (también las notas de tus compañeros), y marca la página como enviada. Puedes seguir corrigiendo: el planillo mostrará «cambios sin enviar». Si hay notas con el ajuste desactualizado se te avisa antes, igual que siempre.</li>
               </ol>
             </div>
-            <div className="p-4 border-2 border-green-100 rounded-xl bg-white space-y-2">
-              <h4 className="font-bold text-gray-900">Cada página tiene su propio borrador</h4>
+            <div className="p-4 border-2 border-green-100 rounded-xl bg-white space-y-2" data-testid="manual-guardado-automatico">
+              <h4 className="font-bold text-gray-900">Guardado automático y trabajo en equipo</h4>
               <p className="text-xs text-gray-600 leading-relaxed">
-                El texto, los ajustes de <strong>Ajustar</strong> y la edición a la que pertenece se guardan por página y fecha en tu navegador: puedes pasar de la 06 a la 07 y volver sin que se mezclen los textos.
-                Las fotos que asignes no se guardan al cerrar la pestaña (se conservan mientras no recargues); se suben al exportar.
+                Cada nota se guarda sola unos segundos después de que dejas de escribir. El indicador de la barra dice <strong>Guardado ✓</strong>, <strong>Guardando…</strong> o
+                <strong> Sin conexión: se guardará al volver</strong> (lo pendiente queda en tu navegador y se envía al reconectar). Las fotos que asignas también se suben al servidor y vuelven al abrir la página.
+              </p>
+              <p className="text-xs text-gray-600 leading-relaxed">
+                Varias personas pueden trabajar la misma página a la vez, cada una en <strong>notas distintas</strong>. Cuando alguien tiene una nota abierta, a los demás les sale
+                <strong> «En uso por …»</strong>: la ven en solo lectura y su texto se actualiza cada pocos segundos. La nota se libera al salir de ella (o a los pocos minutos si la pestaña se queda sin actividad).
+                Si aun así dos personas guardan la misma nota a la vez, la app conserva tu texto y te deja elegir entre <strong>Quedarme con el mío</strong> y <strong>Usar el suyo</strong>.
+              </p>
+              <p className="text-xs text-gray-600 leading-relaxed">
+                Si tenías un borrador de esta página guardado en tu navegador de antes y el servidor no tenía nada, se sube una sola vez y la app te avisa.
               </p>
             </div>
             <div className="p-4 border-2 border-amber-100 rounded-xl bg-white space-y-2">
@@ -326,7 +336,37 @@ export const UserManual: React.FC<UserManualProps> = ({ isOpen, onClose }) => {
             </div>
             <div className="flex items-start gap-3 bg-amber-50 p-4 rounded-lg text-amber-800 text-sm">
               <Info className="shrink-0" size={18} />
-              <p>Las opciones de siempre (galería de plantillas, archivo local) siguen en la misma pantalla para quien no use las carpetas de edición.</p>
+              <p>Las opciones de siempre (galería de plantillas, archivo local) siguen en la misma pantalla para quien no use las carpetas de edición; esos flujos sueltos se guardan solo en tu navegador, como antes.</p>
+            </div>
+          </div>
+        );
+      case 'maquetador':
+        return (
+          <div className="space-y-6" data-testid="manual-maquetador">
+            <h3 className="text-xl font-bold text-gray-900 flex items-center gap-2">
+              <LayoutTemplate className="text-fuchsia-600" /> Modo maquetador
+            </h3>
+            <p className="text-gray-600 leading-relaxed">
+              Solo lo ven los correos que el administrador autoriza en el servidor (variable <code className="bg-gray-100 px-1 rounded">MAQUETADOR_EMAILS</code>): en el planillo, cada página lleva un botón
+              <strong> Maquetar</strong> junto a la fila. Sirve para colocar los avisos y reacomodar los marcos de noticias sin salir de la app. Los redactores no necesitan hacer nada:
+              reciben el cambio con <strong>Actualizar maquetación</strong> y conservan sus textos, que están guardados en el servidor.
+            </p>
+            <div className="bg-fuchsia-50 border-l-4 border-fuchsia-500 p-4 rounded-r-lg">
+              <h4 className="font-bold text-fuchsia-900 mb-2">Paso a paso</h4>
+              <ol className="list-decimal list-inside space-y-2 text-fuchsia-900 text-sm">
+                <li>Deja los avisos en la carpeta de la página (<code>07. ES NOTICIA</code>) como PDF, JPG o PNG cuyo nombre empiece por <code>AVISO</code> (<code>AVISO_FERRETERIA.pdf</code>). El planillo marca la página con <strong>«N avisos por colocar»</strong> hasta que los coloques.</li>
+                <li>Pulsa <strong>Maquetar</strong>. La base es la plantilla de la página (la registrada o la de la carpeta); si aún no tiene, eliges una de la galería.</li>
+                <li>En el panel de la derecha, cada aviso muestra su miniatura, su medida original y una <strong>propuesta</strong> («3 col × 15 cm»). Pulsa <strong>Colocar</strong>: el ancho se encaja en las <strong>6 columnas comerciales</strong>, el alto sigue la proporción y se redondea a la retícula de 12 pt, y el aviso queda <strong>al pie, del lado exterior</strong> (derecha en página impar, izquierda en par). El siguiente se apila hacia el interior en la misma franja o, si no cabe, encima. Si el aviso cambia de tamaño más de un 5 % se avisa («el aviso se reduce un 8 %»). Puedes cambiar sus columnas en el desplegable.</li>
+                <li>Los marcos de texto y foto que el aviso tapa <strong>se acortan solos</strong> hasta el aviso (menos un medianil), en la retícula; las fotos se reencuadran. Si un marco quedaría con menos de 3 líneas o se tapa entero, no se toca y sale en <strong>Por revisar</strong> («Revisar: el aviso tapa TEXTO2»): decídelo tú.</li>
+                <li><strong>Mover y redimensionar</strong>: arrastra cualquier marco o aviso; al seleccionarlo salen tiradores en las esquinas y los lados. Al soltar, los bordes verticales se pegan a las columnas y los horizontales a la retícula; mantén <strong>Alt</strong> para soltar sin ajuste. Las <strong>Guías</strong> muestran las columnas comerciales y la retícula.</li>
+                <li><strong>Deshacer / Rehacer</strong> (Ctrl+Z, Ctrl+Y) recorren los cambios de la sesión. <strong>Recolocar automático</strong> vuelve a la propuesta de la app; el icono de la papelera quita un aviso (lo que acortó vuelve a su tamaño).</li>
+                <li>La vista se actualiza con el render real tras cada cambio y muestra cuánto texto de los redactores ya no cabe («TEXTO1: sobran 4 líneas»), con lo que ellos escribieron hasta ese momento.</li>
+                <li><strong>Guardar maquetación</strong> (pide confirmación si quedan «por revisar») sube <code>07_ES_NOTICIA.designcraft</code> a la carpeta, sustituyendo la anterior, con los avisos incrustados, y marca la página «con aviso».</li>
+              </ol>
+            </div>
+            <div className="flex items-start gap-3 bg-amber-50 p-4 rounded-lg text-amber-800 text-sm">
+              <Info className="shrink-0" size={18} />
+              <p>Fuera de alcance: crear o borrar marcos de noticias y los avisos de página completa (<strong>POR PAGA</strong>), que siguen haciéndose fuera de la app.</p>
             </div>
           </div>
         );

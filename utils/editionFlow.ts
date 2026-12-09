@@ -7,9 +7,9 @@
  *   - algunas páginas no se hacen con la app (crucigrama, clasificados, portada falsa paga): lista configurable de exclusiones.
  *   - la plantilla de la página es el `.designcraft` que NO termina en `_final` (las exportaciones sí); si hay varios, el más reciente.
  *
- * Fase 2 (no implementada): un "modo maquetador" (lista de correos autorizados en el servidor) escribirá en esa misma carpeta el
- * `.designcraft` de la plantilla (mover/redimensionar marcos, avisos AVISO…); `pickTemplateFile` y `detectNewerTemplate` ya
- * distinguen plantilla de exportación, de modo que lo que guarde el maquetador llegará al redactor como "versión más nueva".
+ * Modo maquetador (solo los correos de MAQUETADOR_EMAILS en el servidor): coloca los avisos `AVISO…` de la carpeta y mueve o acorta
+ * marcos, y escribe en esa misma carpeta el `.designcraft` de la plantilla. `pickTemplateFile` y `detectNewerTemplate` distinguen
+ * plantilla de exportación, de modo que lo que guarda el maquetador llega al redactor como "versión más nueva".
  */
 import { dateToISO, parseEditionDate, type FolioForm } from './folio';
 import { normalizeTag } from './tagUtils';
@@ -150,6 +150,50 @@ export const pageStatusFromFiles = (files: DriveFileLike[]): PageStatus => {
     if (finals.length) return { kind: 'exportada', modifiedTime: finals[0].modifiedTime };
     return pickTemplateFile(files) ? { kind: 'lista' } : { kind: 'sin-plantilla' };
 };
+
+// --------------------------------------------------------------------------- //
+// Estado de una página en el planillo (registro del servidor + carpeta de Drive)
+// --------------------------------------------------------------------------- //
+/** Lo que el servidor sabe de una página (`GET /editions/{iso}/summary`). */
+export interface PageSummaryLike { has_content: boolean; editing: string[]; sent_at: number | null; unsent: boolean; con_aviso: boolean; avisos?: string[] }
+
+export type PageState =
+    | { kind: 'sin-empezar' }
+    | { kind: 'en-edicion'; who: string[] }
+    | { kind: 'enviada'; sentAt: number }
+    | { kind: 'sin-enviar'; sentAt?: number };
+
+/** Sin registro (o vacío) = sin empezar; alguien con una nota abierta = en edición; luego enviada o con cambios sin enviar. */
+export const pageStateFromSummary = (s: PageSummaryLike | null | undefined): PageState => {
+    if (!s) return { kind: 'sin-empezar' };
+    if (s.editing.length > 0) return { kind: 'en-edicion', who: s.editing };
+    if (!s.has_content && s.sent_at == null) return { kind: 'sin-empezar' };
+    if (s.sent_at != null && !s.unsent) return { kind: 'enviada', sentAt: s.sent_at };
+    return { kind: 'sin-enviar', sentAt: s.sent_at ?? undefined };
+};
+
+/** "Con aviso": el maquetador dejó una plantilla en la carpeta de la página (o el registro ya la usa como plantilla de carpeta). */
+export const pageHasAviso = (s: Pick<PageSummaryLike, 'con_aviso'> | null | undefined, files: DriveFileLike[] | null | undefined): boolean =>
+    !!s?.con_aviso || (!!files && pickTemplateFile(files) !== null);
+
+// --------------------------------------------------------------------------- //
+// Avisos de la carpeta de la página (los coloca el maquetador)
+// --------------------------------------------------------------------------- //
+/** Un aviso es un PDF, JPG o PNG cuyo nombre empieza por AVISO (`AVISO_FERRETERIA.pdf`, `aviso 3 col.jpg`). */
+export const isAdFile = (name: string): boolean => /^AVISO.*\.(pdf|jpe?g|png)$/i.test(name.trim());
+
+/** Los avisos de la carpeta, por nombre. */
+export const adFiles = <T extends DriveFileLike>(files: T[] | null | undefined): T[] =>
+    (files ?? []).filter(f => isAdFile(f.name)).sort((a, b) => a.name.localeCompare(b.name, 'es'));
+
+/** Avisos de la carpeta que el registro de la página aún no da por colocados (se comparan por nombre de archivo, sin mayúsculas). */
+export const pendingAds = <T extends DriveFileLike>(files: T[] | null | undefined, placed: readonly string[] | null | undefined): T[] => {
+    const done = new Set((placed ?? []).map(n => n.trim().toLowerCase()));
+    return adFiles(files).filter(f => !done.has(f.name.trim().toLowerCase()));
+};
+
+/** "3 avisos por colocar" / "1 aviso por colocar"; vacío si no hay. */
+export const pendingAdsText = (n: number): string => (n <= 0 ? '' : n === 1 ? '1 aviso por colocar' : `${n} avisos por colocar`);
 
 /** ¿Apareció una plantilla más nueva que la que se está usando? Devuelve la candidata o null. */
 export const detectNewerTemplate = <T extends DriveFileLike>(current: DriveFileLike, files: T[]): T | null => {

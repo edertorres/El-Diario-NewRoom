@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ChevronDown, Sparkles, X } from 'lucide-react';
+import { ChevronDown, Lock, Sparkles, X } from 'lucide-react';
 import type { AiConfig } from '../services/gemini';
 import { CountStatus, breakLabel, breakTitle, fromDisplayText, gapLabel, tableOversetLabel } from '../utils/pageEditor';
 import type { FrameBreak } from '../types';
@@ -40,6 +40,8 @@ interface GalleyProps {
     fit?: FitState;
     /** Pocas palabras para cuadrar las columnas (junto al contador). */
     balanceHint?: BalanceHint | null;
+    /** Otra persona tiene la nota ("En uso por Ana"): solo lectura. */
+    lockedBy?: string | null;
     style?: React.CSSProperties;
     className?: string;
 }
@@ -50,7 +52,7 @@ interface GalleyProps {
  */
 export const GalleyEditor: React.FC<GalleyProps> = ({
     label, options, onSelectLabel, onClose, text, onTextChange, placeholder, forcedBreak, status, overset, fillThreshold, aiConfig,
-    intertitleRule = null, gaps, breaks, tableOverset, breaksApprox = false, fit, balanceHint, style, className = '',
+    intertitleRule = null, gaps, breaks, tableOverset, breaksApprox = false, fit, balanceHint, lockedBy = null, style, className = '',
 }) => {
     const taRef = useRef<HTMLTextAreaElement>(null);
     const rootRef = useRef<HTMLElement>(null);
@@ -81,9 +83,14 @@ export const GalleyEditor: React.FC<GalleyProps> = ({
                         </select>
                         <ChevronDown size={14} className="pointer-events-none absolute right-2 text-gray-500" />
                     </label>
+                    {lockedBy && (
+                        <span data-testid="lock-badge" role="status" className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-500 text-white text-xs font-black">
+                            <Lock size={12} /> En uso por {lockedBy}
+                        </span>
+                    )}
                     <MarkupButtons label={label} text={text} intertitleRule={intertitleRule} onChange={onTextChange} small
                         getTextarea={() => taRef.current} />
-                    <button type="button" onClick={() => setAiOpen(v => !v)} aria-expanded={aiOpen} data-testid="galley-ai-toggle"
+                    <button type="button" onClick={() => setAiOpen(v => !v)} aria-expanded={aiOpen} disabled={!!lockedBy} data-testid="galley-ai-toggle"
                         className={`px-2 py-1 rounded-lg text-xs font-bold flex items-center gap-1 border ${aiOpen ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white text-indigo-700 border-indigo-300 hover:bg-indigo-50'}`}
                         title="Reescribir con IA: acorta o alarga el texto para que cuadre con el marco">
                         <Sparkles size={13} /> Reescribir con IA
@@ -106,6 +113,7 @@ export const GalleyEditor: React.FC<GalleyProps> = ({
                     approx={overset?.approx}
                     wrapperClassName="h-full max-w-[70ch] mx-auto rounded-xl bg-white"
                     sharedClassName="p-4 rounded-xl border-2 font-sans leading-relaxed"
+                    readOnly={!!lockedBy}
                     onChange={e => onTextChange(fromDisplayText(e.target.value))}
                     onKeyDown={e => handleLineBreakKey(e, !!forcedBreak)}
                     onPaste={handleTablePaste}

@@ -39,6 +39,10 @@ services:
       - NODE_ENV=production
       - GOOGLE_DRIVE_CLIENT_ID=${GOOGLE_DRIVE_CLIENT_ID}
       - GOOGLE_DRIVE_CLIENT_SECRET=${GOOGLE_DRIVE_CLIENT_SECRET}
+      # Páginas en el servidor: quién puede entrar (opcional; vacío = cualquier cuenta de Google válida). Separados por comas.
+      - ALLOWED_EMAILS=${ALLOWED_EMAILS:-}
+      - ALLOWED_EMAIL_DOMAINS=${ALLOWED_EMAIL_DOMAINS:-}
+      - MAQUETADOR_EMAILS=${MAQUETADOR_EMAILS:-}
     restart: always
 
 volumes:

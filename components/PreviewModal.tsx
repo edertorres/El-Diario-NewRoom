@@ -7,6 +7,7 @@ import type { RenderOptions } from '../services/previewApi';
 import { useFullscreen } from './useFullscreen';
 import { PageCanvas } from './PageCanvas';
 import { PageEditor } from './PageEditor';
+import type { PageSync } from '../services/pageSync';
 import type { PageEditorHandle } from './PageEditor';
 import type { AiConfig } from '../services/gemini';
 import { textsDiffer, textsForFrames, imagesSignature, applyStoryEdit } from '../utils/pageEditor';
@@ -39,6 +40,8 @@ interface PreviewModalProps {
     focusRequest?: { label: string; nonce: number } | null;
     /** Último render mostrado y los textos con los que se hizo (el padre lo usa para resaltar el texto desbordado en el editor de texto). */
     onRenderChange?: (render: { analysis: AnalysisResult; renderedTexts: Record<string, string> } | null) => void;
+    /** Página compartida en el servidor (colaboración con bloqueo por nota). */
+    collab?: PageSync;
 }
 
 const fmt = (n: number) => n.toLocaleString('es-CO');
@@ -46,7 +49,7 @@ const fmt = (n: number) => n.toLocaleString('es-CO');
 /** Render ligero del editor: sin PDF ni marcas, solo la primera página y en WebP (el resto se pide al navegar). */
 const EDITOR_FIRST_RENDER: RenderOptions = { pdf: false, marks: false, pages: [0], scale: 1.5, format: 'webp' };
 
-export const PreviewModal: React.FC<PreviewModalProps> = ({ isOpen, onClose, stories, placeholders, forcedBreakLabels, focusRequest, uploadedImages = [], initialMode = 'view', onStoryTextsChange, onAssignImage, onRemoveImage, aiConfig, onRenderChange }) => {
+export const PreviewModal: React.FC<PreviewModalProps> = ({ isOpen, onClose, stories, placeholders, forcedBreakLabels, focusRequest, uploadedImages = [], initialMode = 'view', onStoryTextsChange, onAssignImage, onRemoveImage, aiConfig, onRenderChange, collab }) => {
     const [showMarks, setShowMarks] = useState(true);
     const [includeImages, setIncludeImages] = useState(uploadedImages.length > 0);
     const [analysis, setAnalysis] = useState<AnalysisResult | null>(null);
@@ -335,6 +338,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({ isOpen, onClose, sto
                             buildStories={idmlEngine.buildStoryXmls.bind(idmlEngine)}
                             initialFits={idmlEngine.getCopyfits()}
                             onFitsChange={fits => idmlEngine.setCopyfits(fits)}
+                            collab={collab}
                             placeholders={placeholders}
                             forcedBreakLabels={forcedBreakLabels}
                             focusRequest={focusRequest}

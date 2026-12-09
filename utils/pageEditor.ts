@@ -295,6 +295,28 @@ export class DraftStore {
         this.onFitsChange?.(this.fitsSnapshot());
     }
 
+    /** Notas que otra persona tiene bloqueadas (por clave normalizada): solo lectura aquí. */
+    private locks: Record<string, string> = {};
+    /** Quién tiene la nota (nombre o correo); null si está libre o es mía. */
+    lockedBy(key: string): string | null { return this.locks[key] ?? null; }
+    /** Reemplaza los bloqueos ajenos vigentes ({clave normalizada: nombre}); avisa solo a las notas que cambiaron. */
+    setLocks(next: Record<string, string>): void {
+        const changed = new Set<string>();
+        for (const k of new Set([...Object.keys(this.locks), ...Object.keys(next)])) if (this.locks[k] !== next[k]) changed.add(k);
+        if (changed.size === 0) return;
+        this.locks = { ...next };
+        this.ver++;
+        for (const k of changed) this.subs.get(k)?.forEach(fn => fn());
+        this.all.forEach(fn => fn());
+    }
+    /** Pone (o quita con null) el ajuste que viene del servidor junto con el texto de otra persona; no se vuelve a guardar. */
+    loadFit(key: string, fit: StoryFit | null): void {
+        if (fit) this.fits[key] = fit; else if (key in this.fits) delete this.fits[key]; else return;
+        this.ver++;
+        this.subs.get(key)?.forEach(fn => fn());
+        this.all.forEach(fn => fn());
+    }
+
     get(key: string): string { return this.map[key] ?? ''; }
     has(key: string): boolean { return key in this.map; }
     /** Copia {clave: texto} de todos los borradores. */

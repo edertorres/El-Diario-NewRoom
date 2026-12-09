@@ -1,5 +1,5 @@
 import React, { useCallback, useLayoutEffect, useRef, useState } from 'react';
-import { Camera, ImagePlus, Replace, Sparkles, X, CornerDownRight } from 'lucide-react';
+import { Camera, ImagePlus, Lock, Replace, Sparkles, X, CornerDownRight } from 'lucide-react';
 import type { AiConfig } from '../services/gemini';
 import { hasAiKey } from '../services/gemini';
 import { CountStatus, PpiLevel, classifyPpi } from '../utils/pageEditor';
@@ -68,7 +68,9 @@ export const TextBar: React.FC<{
     label: string; text: string; status: CountStatus; overset?: OversetView | null; fillThreshold: number; aiConfig?: AiConfig;
     intertitleRule: IntertitleRule | null; onChange: (text: string) => void; getTextarea: () => HTMLTextAreaElement | null;
     place: BarPlacement & { containerH: number; barH: number };
-}> = ({ label, text, status, overset, fillThreshold, aiConfig, intertitleRule, onChange, getTextarea, place }) => {
+    /** Otra persona tiene la nota: solo lectura (los botones que cambian el texto se desactivan). */
+    lockedBy?: string | null;
+}> = ({ label, text, status, overset, fillThreshold, aiConfig, intertitleRule, onChange, getTextarea, place, lockedBy }) => {
     const [aiOpen, setAiOpen] = useState(false);
     const aiBtn = useRef<HTMLButtonElement>(null);
     const key = hasAiKey();
@@ -78,6 +80,12 @@ export const TextBar: React.FC<{
     const room = place.side === 'above' ? place.top - 8 : place.containerH - (place.top + place.barH) - 8;
     return (
         <>
+            {lockedBy && (
+                <span data-testid="bar-locked" role="status" className="flex items-center gap-1 px-1.5 py-1 rounded-md bg-amber-100 border border-amber-300 text-[11px] font-black text-amber-900 whitespace-nowrap">
+                    <Lock size={12} /> En uso por {lockedBy}
+                </span>
+            )}
+            <fieldset disabled={!!lockedBy} className="contents">
             <MarkupButtons label={label} text={text} intertitleRule={intertitleRule} getTextarea={getTextarea} onChange={onChange} small intertitleButton={interOk} />
             <UnpairedBold text={text} compact />
             {key && (
@@ -87,6 +95,7 @@ export const TextBar: React.FC<{
                     <Sparkles size={13} /> IA
                 </button>
             )}
+            </fieldset>
             {sep}
             <Meter status={status} threshold={fillThreshold} dense />
             {overset && (

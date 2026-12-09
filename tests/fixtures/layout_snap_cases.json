@@ -1,0 +1,15 @@
+{
+  "_": "Casos compartidos del ajuste a columnas y retícula: preview-service/tests/test_layout_math.py y tests/layoutMath.test.ts",
+  "geo": { "grid": 12, "gridOrigin": 36 },
+  "edges": [29.76, 142.7, 156.85, 198.61, 218.93, 269.78, 283.93, 396.86, 411.01, 523.95, 538.1, 651.03, 665.18, 778.11],
+  "tol": 8,
+  "cases": [
+    { "name": "mover: el borde derecho se pega a la columna y el alto a la retícula", "mode": "move", "rect": [303, 505, 413, 625], "expect": [301.01, 504, 411.01, 624] },
+    { "name": "mover: sin columna cerca solo se ajusta a la retícula", "mode": "move", "rect": [320, 500, 420, 620], "expect": [320, 504, 420, 624] },
+    { "name": "mover: ya ajustado no cambia", "mode": "move", "rect": [283.93, 504, 396.86, 624], "expect": [283.93, 504, 396.86, 624] },
+    { "name": "redimensionar: los cuatro bordes", "mode": "resize", "rect": [200, 481, 395, 599], "expect": [198.61, 480, 396.86, 600] },
+    { "name": "redimensionar: solo el borde derecho", "mode": "resize", "which": ["r"], "rect": [200, 481, 395, 599], "expect": [200, 481, 396.86, 599] },
+    { "name": "redimensionar: solo el borde inferior", "mode": "resize", "which": ["b"], "rect": [200, 481, 395, 599], "expect": [200, 481, 395, 600] },
+    { "name": "redimensionar: tamaño mínimo de una línea", "mode": "resize", "rect": [100, 100, 104, 105], "expect": [100, 96, 112, 108] }
+  ]
+}

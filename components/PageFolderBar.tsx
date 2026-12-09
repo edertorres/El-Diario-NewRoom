@@ -1,6 +1,8 @@
-import React from 'react';
-import { RefreshCw, Loader2, FolderOpen, Download, UploadCloud, AlertTriangle, X, CheckCircle } from 'lucide-react';
+import React, { useSyncExternalStore } from 'react';
+import { RefreshCw, Loader2, FolderOpen, Download, AlertTriangle, X, CheckCircle } from 'lucide-react';
 import type { LayoutDiff, PageContext } from '../utils/editionFlow';
+import type { PageSync } from '../services/pageSync';
+import { SaveIndicator } from './SaveIndicator';
 
 interface Props {
   ctx: PageContext;
@@ -8,14 +10,14 @@ interface Props {
   candidate: { name: string; modifiedTime?: string } | null;
   checking: boolean;
   updating: boolean;
-  savingCopy: boolean;
-  /** La plantilla se eligió de la galería y aún no está en la carpeta de la página. */
-  canSaveCopy: boolean;
+  /** La página en el servidor (guardado automático y choques de versión). */
+  sync: PageSync | null;
+  /** Nombre de la plantilla de la galería cuando la página no usa una de la carpeta. */
+  galleryName: string | null;
   message: string | null;
   report: (LayoutDiff & { file: string }) | null;
   onCheck: () => void;
   onUpdate: () => void;
-  onSaveCopy: () => void;
   onDismissReport: () => void;
 }
 
@@ -25,7 +27,30 @@ const fmt = (iso?: string): string => {
 };
 
 /** Barra de la página abierta desde una carpeta: origen de la maquetación, revisión de versiones nuevas y guardado de la copia. */
-const PageFolderBar: React.FC<Props> = ({ ctx, candidate, checking, updating, savingCopy, canSaveCopy, message, report, onCheck, onUpdate, onSaveCopy, onDismissReport }) => (
+/** Choques de versión: se conserva el texto propio y se ofrece elegir. */
+const Conflicts: React.FC<{ sync: PageSync }> = ({ sync }) => {
+  useSyncExternalStore(sync.subscribeStatus, sync.getSnapshot);
+  const list = sync.getConflicts();
+  if (list.length === 0) return null;
+  return (
+    <div className="space-y-2" data-testid="page-conflicts">
+      {list.map(c => (
+        <div key={c.label} className="bg-red-50 border border-red-300 text-red-900 rounded-xl px-4 py-2.5 flex flex-wrap items-center gap-3" data-testid={`conflict-${c.label}`}>
+          <AlertTriangle size={16} className="shrink-0" />
+          <span className="text-sm flex-1 min-w-[16rem]">
+            <strong>{c.label}</strong>: {c.theirs.updated_by_name || c.theirs.updated_by || 'otra persona'} guardó esta nota mientras la editabas. Tu texto se conserva en pantalla.
+          </span>
+          <button onClick={() => sync.resolveConflict(c.label, 'mine')} data-testid={`conflict-mine-${c.label}`}
+            className="px-3 py-1.5 text-xs font-bold bg-red-600 text-white rounded-lg hover:bg-red-700">Quedarme con el mío</button>
+          <button onClick={() => sync.resolveConflict(c.label, 'theirs')} data-testid={`conflict-theirs-${c.label}`}
+            className="px-3 py-1.5 text-xs font-bold bg-white border border-red-300 text-red-800 rounded-lg hover:bg-red-100">Usar el suyo</button>
+        </div>
+      ))}
+    </div>
+  );
+};
+
+const PageFolderBar: React.FC<Props> = ({ ctx, candidate, checking, updating, sync, galleryName, message, report, onCheck, onUpdate, onDismissReport }) => (
   <div className="mb-4 space-y-2" data-testid="page-bar">
     <div className="bg-white border border-indigo-200 rounded-xl px-4 py-2.5 flex flex-wrap items-center gap-x-4 gap-y-2">
       <div className="flex items-center gap-2 min-w-0">
@@ -36,15 +61,9 @@ const PageFolderBar: React.FC<Props> = ({ ctx, candidate, checking, updating, sa
       <div className="text-xs text-gray-600 flex-1 min-w-0 truncate" data-testid="page-bar-source">
         {ctx.source
           ? <>Maquetación: <strong>{ctx.source.name}</strong>{ctx.source.modifiedTime ? ` (${fmt(ctx.source.modifiedTime)})` : ''}</>
-          : 'Esta página aún no tiene maquetación en la carpeta.'}
+          : galleryName ? <>Plantilla: <strong>{galleryName}</strong> (galería)</> : 'Esta página no tiene maquetación en la carpeta.'}
       </div>
-      {canSaveCopy && (
-        <button onClick={onSaveCopy} disabled={savingCopy} data-testid="page-save-copy"
-          className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 disabled:opacity-50">
-          {savingCopy ? <Loader2 className="animate-spin" size={14} /> : <UploadCloud size={14} />}
-          Guardar copia en la carpeta de la página
-        </button>
-      )}
+      {sync && <SaveIndicator sync={sync} />}
       <button onClick={onCheck} disabled={checking || updating} data-testid="page-check"
         className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold bg-gray-100 text-gray-700 rounded-lg hover:bg-gray-200 disabled:opacity-50">
         {checking ? <Loader2 className="animate-spin" size={14} /> : <RefreshCw size={14} />}
@@ -53,6 +72,7 @@ const PageFolderBar: React.FC<Props> = ({ ctx, candidate, checking, updating, sa
     </div>
 
     {message && <div className="text-xs text-gray-600 px-2" data-testid="page-bar-message">{message}</div>}
+    {sync && <Conflicts sync={sync} />}
 
     {candidate && (
       <div className="bg-amber-50 border border-amber-300 text-amber-900 rounded-xl px-4 py-2.5 flex flex-wrap items-center gap-3" data-testid="page-update-offer">

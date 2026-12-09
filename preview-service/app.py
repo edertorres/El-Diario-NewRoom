@@ -14,7 +14,7 @@ import threading
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from fastapi import FastAPI, File, UploadFile, HTTPException, Form
+from fastapi import Depends, FastAPI, File, Header, UploadFile, HTTPException, Form, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
@@ -22,6 +22,8 @@ from pydantic import BaseModel
 import httpx
 import designcraft_engine
 import copyfit
+import layout_ops
+import pages_store
 
 # Configurar logging
 logging.basicConfig(
@@ -45,7 +47,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["X-Convert-Warnings"],
+    expose_headers=["X-Convert-Warnings", "X-Layout-Ads"],
 )
 
 # ── Google OAuth (el client secret vive solo en el backend) ─────────────────
@@ -146,6 +148,192 @@ class LogEntry(BaseModel):
     destination: str
 
 
+
+# ── Páginas de la edición en el servidor (persistencia y colaboración) ───────
+# Autenticación: el frontend manda el access token de Google; se valida contra userinfo (caché de 5 min por token).
+# ALLOWED_EMAILS / ALLOWED_EMAIL_DOMAINS (separados por comas) limitan quién entra; sin ninguna, entra cualquier cuenta válida.
+# GOOGLE_USERINFO_URL solo se cambia en pruebas (apuntar a un userinfo simulado).
+USERINFO_URL = os.environ.get("GOOGLE_USERINFO_URL", "https://www.googleapis.com/oauth2/v3/userinfo")
+TOKEN_CACHE_TTL = 300
+_token_cache: Dict[str, tuple] = {}
+_token_lock = threading.Lock()
+
+
+def _csv_env(name: str) -> List[str]:
+    return [x.strip().lower() for x in os.environ.get(name, "").split(",") if x.strip()]
+
+
+def email_allowed(email: str) -> bool:
+    emails, domains = _csv_env("ALLOWED_EMAILS"), _csv_env("ALLOWED_EMAIL_DOMAINS")
+    if not emails and not domains:
+        return True
+    email = email.lower()
+    return email in emails or email.rsplit("@", 1)[-1] in [d.lstrip("@") for d in domains]
+
+
+async def current_user(authorization: Optional[str] = Header(default=None)) -> dict:
+    token = ""
+    if authorization and authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="Falta el token de Google")
+    now = time.time()
+    with _token_lock:
+        hit = _token_cache.get(token)
+        if hit and hit[1] > now:
+            return hit[0]
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await client.get(USERINFO_URL, headers={"Authorization": f"Bearer {token}"})
+    except httpx.HTTPError:
+        raise HTTPException(status_code=503, detail="No se pudo validar la sesión con Google")
+    if resp.status_code in (400, 401, 403):
+        raise HTTPException(status_code=401, detail="Sesión de Google no válida o vencida")
+    if resp.status_code != 200:
+        raise HTTPException(status_code=503, detail="No se pudo validar la sesión con Google")
+    try:
+        info = resp.json()
+    except ValueError:
+        raise HTTPException(status_code=503, detail="Respuesta no válida de Google")
+    email = str(info.get("email") or "").strip().lower()
+    if not email or info.get("email_verified") is False:
+        raise HTTPException(status_code=401, detail="La cuenta de Google no tiene un correo verificado")
+    if not email_allowed(email):
+        raise HTTPException(status_code=403, detail="Tu correo no está autorizado para usar la app")
+    user = {"email": email, "name": str(info.get("name") or email.split("@")[0])}
+    with _token_lock:
+        if len(_token_cache) > 500:
+            for k in [k for k, v in _token_cache.items() if v[1] <= now]:
+                _token_cache.pop(k, None)
+        _token_cache[token] = (user, now + TOKEN_CACHE_TTL)
+    return user
+
+
+# Roles: todos son redactores; los correos de MAQUETADOR_EMAILS (separados por comas) además son maquetadores
+# (colocar avisos y mover/redimensionar marcos). Se lee en cada petición: cambiarla en Coolify solo pide reiniciar el servicio.
+def is_maquetador(email: str) -> bool:
+    return (email or "").strip().lower() in _csv_env("MAQUETADOR_EMAILS")
+
+
+async def maquetador_user(user: dict = Depends(current_user)) -> dict:
+    if not is_maquetador(user["email"]):
+        raise HTTPException(status_code=403, detail="Solo un maquetador puede usar el modo maquetador")
+    return user
+
+
+@app.get("/me")
+def me(user: dict = Depends(current_user)):
+    return {"email": user["email"], "name": user["name"], "roles": ["redactor", "maquetador"] if is_maquetador(user["email"]) else ["redactor"]}
+
+
+PAGES = pages_store.PageStore(BASE_DIR / "database" / "pages.db", BASE_DIR / "uploads")
+
+
+def _raise(e: pages_store.StoreError):
+    raise HTTPException(status_code=e.status, detail={"message": e.detail, **e.extra})
+
+
+class PagePut(BaseModel):
+    edition_folder_id: Optional[str] = None
+    page_folder_id: Optional[str] = None
+    template_source: Optional[dict] = None
+    con_aviso: Optional[bool] = None
+    avisos: Optional[List[str]] = None
+
+
+class StoryPut(BaseModel):
+    base_version: int = 0
+    text: Optional[str] = None
+    fit: Optional[dict] = None
+
+
+@app.get("/pages/{key}")
+def get_page(key: str, user: dict = Depends(current_user)):
+    page = PAGES.get_page(key)
+    me = {"me": user["email"], "me_name": user["name"]}  # quién es el servidor: el frontend distingue así sus bloqueos de los ajenos
+    return {"exists": False, "key": key, "stories": {}, "locks": [], "images": [], "seq": 0, **me} if page is None else {"exists": True, **page, **me}
+
+
+@app.put("/pages/{key}")
+def put_page(key: str, body: PagePut, user: dict = Depends(current_user)):
+    sent = body.model_fields_set
+    kw = {f: getattr(body, f) for f in ("edition_folder_id", "page_folder_id", "template_source", "con_aviso", "avisos") if f in sent}
+    if "avisos" in kw and not is_maquetador(user["email"]):
+        raise HTTPException(status_code=403, detail="Solo un maquetador puede registrar los avisos de la página")
+    try:
+        return {"exists": True, **PAGES.put_page(key, user, **kw)}
+    except pages_store.StoreError as e:
+        _raise(e)
+
+
+@app.put("/pages/{key}/stories/{label}")
+def put_story(key: str, label: str, body: StoryPut, user: dict = Depends(current_user)):
+    sent = body.model_fields_set
+    kw = {}
+    if "text" in sent and body.text is not None:
+        kw["text"] = body.text
+    if "fit" in sent:
+        kw["fit"] = body.fit
+    try:
+        return PAGES.put_story(key, label, user, base_version=body.base_version, **kw)
+    except pages_store.StoreError as e:
+        _raise(e)
+
+
+@app.post("/pages/{key}/locks/{label}")
+def take_lock(key: str, label: str, user: dict = Depends(current_user)):
+    try:
+        return PAGES.acquire_lock(key, label, user)
+    except pages_store.StoreError as e:
+        _raise(e)
+
+
+@app.delete("/pages/{key}/locks/{label}")
+def drop_lock(key: str, label: str, user: dict = Depends(current_user)):
+    return {"released": PAGES.release_lock(key, label, user)}
+
+
+@app.get("/pages/{key}/changes")
+def page_changes(key: str, since: int = Query(0, ge=0), user: dict = Depends(current_user)):
+    return {**PAGES.changes(key, since), "me": user["email"]}
+
+
+@app.post("/pages/{key}/images/{label}")
+async def upload_page_image(key: str, label: str, file: UploadFile = File(...), user: dict = Depends(current_user)):
+    data = await file.read(pages_store.MAX_IMAGE + 1)
+    try:
+        return PAGES.put_image(key, label, user, filename=file.filename or "foto", mime=file.content_type, data=data)
+    except pages_store.StoreError as e:
+        _raise(e)
+
+
+@app.get("/pages/{key}/images/{label}")
+def download_page_image(key: str, label: str, user: dict = Depends(current_user)):
+    try:
+        img = PAGES.get_image(key, label)
+    except pages_store.StoreError as e:
+        _raise(e)
+    return FileResponse(img["path"], media_type=img["mime"] or "application/octet-stream", filename=img["filename"],
+                        headers={"ETag": img["sha256"], "Cache-Control": "private, max-age=3600"})
+
+
+@app.delete("/pages/{key}/images/{label}")
+def delete_page_image(key: str, label: str, user: dict = Depends(current_user)):
+    return {"deleted": PAGES.delete_image(key, label, user)}
+
+
+@app.post("/pages/{key}/sent")
+def page_sent(key: str, user: dict = Depends(current_user)):
+    return {"exists": True, **PAGES.mark_sent(key, user)}
+
+
+@app.get("/editions/{iso}/summary")
+def edition_summary(iso: str, user: dict = Depends(current_user)):
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", iso):
+        raise HTTPException(status_code=400, detail="Fecha no válida (AAAA-MM-DD)")
+    return {"iso": iso, "pages": PAGES.summary(iso), "server_time": time.time()}
+
+
 # ── Jobs de análisis (limpieza de assets) ────────────────────────────────────
 
 def _cleanup_stale_jobs():
@@ -157,6 +345,7 @@ def _cleanup_stale_jobs():
             stale = [jid for jid, job in _jobs.items() if now - job["created_at"] > JOB_TTL]
             for jid in stale:
                 job = _jobs.pop(jid)
+                _layout_locks.pop(jid, None)
                 shutil.rmtree(job["tmp_dir"], ignore_errors=True)
 
 threading.Thread(target=_cleanup_stale_jobs, daemon=True).start()
@@ -597,13 +786,177 @@ async def make_pdf(job_id: str = Form(...), clean: bool = Form(False)):
 def _drop_job(job_id: str, tmp_dir: Path):
     with _jobs_lock:
         _jobs.pop(job_id, None)
+    _layout_locks.pop(job_id, None)
     shutil.rmtree(tmp_dir, ignore_errors=True)
+
+# ── Modo maquetador: avisos y marcos de una página (solo MAQUETADOR_EMAILS) ──────────────────────────────────────────────
+# Un job de maquetación guarda la plantilla y los avisos; cada /layout/{job}/apply reproduce la lista completa de operaciones
+# del cliente desde la plantilla (deshacer = mandar la lista sin la última). Si el job expira (JOB_TTL sin uso) responde 410 y el
+# cliente vuelve a abrir (/layout/open) con lo que ya tiene en memoria.
+MAX_LAYOUT_ADS = 24
+_layout_locks: Dict[str, threading.Lock] = {}
+
+
+def _layout_job(job_id: str) -> dict:
+    if not re.fullmatch(r"[0-9a-f]{32}", job_id):
+        raise HTTPException(status_code=422, detail="job_id no válido")
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+        if job and job.get("layout") and (Path(job["tmp_dir"]) / "ctx.json").is_file():
+            job["created_at"] = time.time()
+            return job
+    raise HTTPException(status_code=410, detail="La sesión de maquetación expiró: vuelve a abrirla")
+
+
+def _parse_ops(raw: str) -> List[dict]:
+    try:
+        ops = json.loads(raw)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="ops debe ser un JSON [{op, ...}]")
+    if not isinstance(ops, list) or len(ops) > 500 or not all(isinstance(o, dict) for o in ops):
+        raise HTTPException(status_code=422, detail="ops debe ser una lista de operaciones")
+    return ops
+
+
+def _page_texts(page_key: Optional[str]) -> Dict[str, str]:
+    """Textos que los redactores ya guardaron en el servidor, para decir cuánto deja de caber con la nueva maquetación."""
+    page = PAGES.get_page(page_key) if page_key else None
+    return {label: st["text"] for label, st in (page or {}).get("stories", {}).items() if (st.get("text") or "").strip()}
+
+
+def _layout_run(job_id: str, job: dict, ops: List[dict], scale: float) -> dict:
+    tmp = Path(job["tmp_dir"])
+    with _layout_locks.setdefault(job_id, threading.Lock()):
+        ctx = json.loads((tmp / "ctx.json").read_text("utf-8"))
+        job["rev"] = job.get("rev", 0) + 1
+        name = f"page-{job['rev']:03d}.png"
+        result = layout_ops.run_job(tmp, ctx, job["page_number"], ops, _page_texts(job.get("page_key")), tmp / name, scale)
+        for old in tmp.glob("page-*.png"):  # solo se conservan los dos últimos renders
+            m = re.fullmatch(r"page-(\d+)\.png", old.name)
+            if m and int(m.group(1)) < job["rev"] - 1:
+                old.unlink(missing_ok=True)
+    w, h = designcraft_engine._png_size(tmp / name) or (0, 0)
+    result.update({"jobId": job_id, "rev": job["rev"], "page": {"png": f"assets/{job_id}/{name}", "pxWidth": w, "pxHeight": h,
+                                                               "width": result["geo"]["width"], "height": result["geo"]["height"]}})
+    return result
+
+
+@app.post("/layout/open")
+async def layout_open(
+    template: UploadFile = File(...),
+    ads: List[UploadFile] = File(default=[]),
+    page_key: Optional[str] = Form(None),
+    scale: float = Form(1.5),
+    user: dict = Depends(maquetador_user),
+):
+    """Abre una sesión de maquetación: la plantilla (.designcraft) de la página y los avisos (AVISO*.pdf|jpg|png) de su carpeta.
+    Devuelve `jobId`, la geometría (área útil, columnas comerciales, retícula), los marcos, los avisos con su propuesta de
+    tamaño, las miniaturas (`thumbs`) y el render de la página tal como está la plantilla."""
+    page_number = 1
+    if page_key:
+        m = re.fullmatch(r"\d{4}-\d{2}-\d{2}\|(\d{1,3})", page_key)
+        if not m:
+            raise HTTPException(status_code=422, detail="page_key no válida (AAAA-MM-DD|NN)")
+        page_number = int(m.group(1))
+    if not 0.5 <= scale <= 3:
+        raise HTTPException(status_code=422, detail="scale debe estar entre 0.5 y 3")
+    if len(ads) > MAX_LAYOUT_ADS:
+        raise HTTPException(status_code=422, detail=f"Demasiados avisos (máximo {MAX_LAYOUT_ADS})")
+    job_id = uuid.uuid4().hex
+    tmp_dir = Path(tempfile.mkdtemp(prefix="lay-", dir=TEMP_BASE))
+    try:
+        (tmp_dir / "ads").mkdir()
+        (tmp_dir / "base.designcraft").write_bytes(await template.read())
+        saved: Dict[str, Path] = {}
+        for up in ads:
+            name = _safe_filename(up.filename)
+            if not layout_ops.is_ad_file(name):
+                raise HTTPException(status_code=422, detail=f"{name} no es un aviso (AVISO….pdf, .jpg o .png)")
+            data = await up.read(layout_ops.MAX_AD_BYTES + 1)
+            if len(data) > layout_ops.MAX_AD_BYTES:
+                raise HTTPException(status_code=413, detail=f"{name} pesa demasiado")
+            (tmp_dir / "ads" / name).write_bytes(data)
+            saved[name] = tmp_dir / "ads" / name
+        job = {"tmp_dir": str(tmp_dir), "created_at": time.time(), "layout": True, "page_key": page_key, "page_number": page_number, "email": user["email"]}
+        async with _analyze_sem:
+            def go():
+                ctx = layout_ops.read_context(tmp_dir / "base.designcraft", saved)
+                (tmp_dir / "ctx.json").write_text(json.dumps(ctx), "utf-8")
+                thumbs = {}
+                for i, name in enumerate(saved, 1):
+                    if layout_ops.make_thumb(saved[name], tmp_dir / f"ad-{i:02d}.png"):
+                        thumbs[name] = f"assets/{job_id}/ad-{i:02d}.png"
+                with _jobs_lock:
+                    _jobs[job_id] = job
+                out = _layout_run(job_id, job, [], scale)
+                out["thumbs"] = thumbs
+                return out
+            return await asyncio.to_thread(go)
+    except HTTPException:
+        _drop_job(job_id, tmp_dir)
+        raise
+    except layout_ops.LayoutError as exc:
+        _drop_job(job_id, tmp_dir)
+        raise HTTPException(status_code=422, detail=str(exc))
+    except designcraft_engine.DesignCraftError as exc:
+        logger.error("DesignCraft falló en /layout/open: %s", exc)
+        _drop_job(job_id, tmp_dir)
+        raise HTTPException(status_code=422, detail=f"No se pudo abrir la plantilla: {exc}")
+    except Exception as exc:
+        logger.exception("Error en /layout/open")
+        _drop_job(job_id, tmp_dir)
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/layout/{job_id}/apply")
+async def layout_apply(job_id: str, ops: str = Form("[]"), scale: float = Form(1.5), user: dict = Depends(maquetador_user)):
+    """Aplica la lista completa de operaciones [{op: placeAd|move|resize|removeAd|autoArrange, ...}] sobre la plantilla del job y
+    devuelve la geometría nueva, los avisos "Revisar", lo que ya no cabe del texto de los redactores y el render."""
+    job = _layout_job(job_id)
+    parsed = _parse_ops(ops)
+    if not 0.5 <= scale <= 3:
+        raise HTTPException(status_code=422, detail="scale debe estar entre 0.5 y 3")
+    try:
+        async with _analyze_sem:
+            return await asyncio.to_thread(_layout_run, job_id, job, parsed, scale)
+    except layout_ops.LayoutError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except designcraft_engine.DesignCraftError as exc:
+        logger.error("DesignCraft falló en /layout/apply: %s", exc)
+        raise HTTPException(status_code=422, detail=f"No se pudo aplicar el cambio: {exc}")
+    except Exception as exc:
+        logger.exception("Error en /layout/apply")
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/layout/{job_id}/export")
+async def layout_export(job_id: str, ops: str = Form("[]"), user: dict = Depends(maquetador_user)):
+    """Genera el .designcraft de la página con las operaciones dadas (avisos incrustados). Los avisos colocados van en el header
+    `X-Layout-Ads` (JSON con los nombres de archivo)."""
+    job = _layout_job(job_id)
+    parsed = _parse_ops(ops)
+    try:
+        async with _analyze_sem:
+            result = await asyncio.to_thread(_layout_run, job_id, job, parsed, 1.0)
+        cur = Path(job["tmp_dir"]) / "cur.designcraft"
+        placed = [a["file"] for a in result["ads"] if a["placed"]]
+        return Response(content=cur.read_bytes(), media_type="application/octet-stream",
+                        headers={"X-Layout-Ads": json.dumps(placed, ensure_ascii=True)})
+    except layout_ops.LayoutError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except designcraft_engine.DesignCraftError as exc:
+        logger.error("DesignCraft falló en /layout/export: %s", exc)
+        raise HTTPException(status_code=422, detail=f"No se pudo generar el .designcraft: {exc}")
+    except Exception as exc:
+        logger.exception("Error en /layout/export")
+        raise HTTPException(status_code=500, detail=str(exc))
+
 
 
 @app.get("/assets/{job_id}/{file}")
 async def get_asset(job_id: str, file: str):
     """Sirve un PNG/WebP o el PDF de un job. Solo nombres planos, sin rutas."""
-    if not re.fullmatch(r"[0-9a-f]{32}", job_id) or not re.fullmatch(r"(page-\d+(-clean)?\.(png|webp)|document(-clean)?\.pdf)", file):
+    if not re.fullmatch(r"[0-9a-f]{32}", job_id) or not re.fullmatch(r"(page-\d+(-clean)?\.(png|webp)|document(-clean)?\.pdf|ad-\d+\.png)", file):
         raise HTTPException(status_code=404, detail="Asset no encontrado")
     with _jobs_lock:
         job = _jobs.get(job_id)

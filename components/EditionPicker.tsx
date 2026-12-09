@@ -1,9 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Loader2, CalendarDays, FileText, AlertCircle, ChevronLeft, ChevronRight, Folder, Ban } from 'lucide-react';
+import { Loader2, CalendarDays, FileText, AlertCircle, ChevronLeft, ChevronRight, Folder, Ban, LayoutTemplate } from 'lucide-react';
 import { listFolders, listFilesInFolder, getFolderInfo } from '../services/driveApi';
+import { pagesApi, type PageSummary } from '../services/pagesApi';
+import { ApiError } from '../services/pageSync';
 import {
-  defaultEdition, listEditions, listPageEntries, mapLimit, monthGrid, shiftMonth, pageStatusFromFiles, parseEditionFolderName,
-  type EditionFolder, type PageEntry, type PageFolder, type PageStatus,
+  defaultEdition, listEditions, listPageEntries, mapLimit, monthGrid, shiftMonth, pageDraftKey, pageHasAviso, pageStateFromSummary, parseEditionFolderName,
+  adFiles, pendingAds, pendingAdsText,
+  type EditionFolder, type PageEntry, type PageFolder, type PageState,
 } from '../utils/editionFlow';
 import { formatSpanishDate, isoToDate } from '../utils/folio';
 
@@ -13,6 +16,8 @@ interface Props {
   /** Secciones que no se hacen con la app. */
   excluded: string[];
   onOpen: (page: PageFolder, edition: EditionFolder) => void;
+  /** Solo para un maquetador (rol del servidor): abre el modo maquetador de la página. Sin esto no hay botón «Maquetar». */
+  onLayout?: (page: PageFolder, edition: EditionFolder) => void;
   busy?: boolean;
 }
 
@@ -30,33 +35,46 @@ const editionLabel = (e: EditionFolder): string => {
   return d ? formatSpanishDate(d) : e.name;
 };
 const ymOf = (iso: string) => ({ y: +iso.slice(0, 4), m: +iso.slice(5, 7) });
-const fmtTime = (t?: string): string => {
-  const d = t ? new Date(t) : null;
+const fmtTime = (t?: number | string): string => {
+  const d = t == null ? null : new Date(typeof t === 'number' ? t * 1000 : t);
   return d && !isNaN(d.getTime()) ? d.toLocaleString('es', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
 };
 
-type StatusState = PageStatus | 'cargando' | 'desconocido';
+/** Cada 15 s se vuelve a leer el estado de las páginas (quién está editando, qué se envió). */
+const SUMMARY_POLL_MS = 15000;
 
-const StatusBadge: React.FC<{ s: StatusState }> = ({ s }) => {
-  if (s === 'cargando') return <span className="text-xs text-gray-400 flex items-center gap-1"><Loader2 className="animate-spin" size={12} /> …</span>;
-  if (s === 'desconocido') return <span className="text-xs font-semibold text-amber-700 bg-amber-50 border border-amber-200 rounded-full px-2 py-0.5">estado desconocido</span>;
-  if (s.kind === 'lista') return <span className="text-xs font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-full px-2 py-0.5">lista para escribir</span>;
-  if (s.kind === 'exportada') {
-    const t = fmtTime(s.modifiedTime);
-    return <span className="text-xs font-semibold text-indigo-700 bg-indigo-50 border border-indigo-200 rounded-full px-2 py-0.5">exportada{t ? ` · ${t}` : ''}</span>;
-  }
-  return <span className="text-xs font-semibold text-gray-500 bg-gray-100 border border-gray-200 rounded-full px-2 py-0.5">sin plantilla</span>;
-};
+const Chip: React.FC<{ tone: string; testid?: string; children: React.ReactNode }> = ({ tone, testid, children }) => (
+  <span data-testid={testid} className={`text-xs font-semibold border rounded-full px-2 py-0.5 ${tone}`}>{children}</span>
+);
+
+/** Estado de la página: del servidor (sin empezar, en edición, enviada, cambios sin enviar) más "con aviso" si el maquetador dejó plantilla. */
+const StatusBadge: React.FC<{ state: PageState | 'cargando' | 'desconocido'; aviso: boolean | 'cargando' }> = ({ state, aviso }) => (
+  <span className="flex items-center gap-1.5">
+    {aviso === true && <Chip testid="badge-aviso" tone="text-fuchsia-700 bg-fuchsia-50 border-fuchsia-200">con aviso</Chip>}
+    {state === 'cargando' ? <span className="text-xs text-gray-400 flex items-center gap-1"><Loader2 className="animate-spin" size={12} /> …</span>
+      : state === 'desconocido' ? <Chip tone="text-amber-700 bg-amber-50 border-amber-200">estado desconocido</Chip>
+      : state.kind === 'en-edicion' ? <Chip testid="badge-en-edicion" tone="text-amber-800 bg-amber-50 border-amber-300">en edición · {state.who.join(', ')}</Chip>
+      : state.kind === 'enviada' ? <Chip testid="badge-enviada" tone="text-indigo-700 bg-indigo-50 border-indigo-200">enviada · {fmtTime(state.sentAt)}</Chip>
+      : state.kind === 'sin-enviar' ? <Chip testid="badge-sin-enviar" tone="text-emerald-700 bg-emerald-50 border-emerald-200">{state.sentAt != null ? 'cambios sin enviar' : 'con texto · sin enviar'}</Chip>
+      : <Chip testid="badge-sin-empezar" tone="text-gray-500 bg-gray-100 border-gray-200">sin empezar</Chip>}
+  </span>
+);
 
 /** Paso "Elige la edición y la página": calendario de ediciones y planillo de páginas con su estado. */
-const EditionPicker: React.FC<Props> = ({ rootFolderId, excluded, onOpen, busy }) => {
+const EditionPicker: React.FC<Props> = ({ rootFolderId, excluded, onOpen, onLayout, busy }) => {
   const [rootName, setRootName] = useState('');
   const [rootFolders, setRootFolders] = useState<Array<{ id: string; name: string }>>([]);
   const [editions, setEditions] = useState<EditionFolder[]>([]);
   const [edition, setEdition] = useState<EditionFolder | null>(null);
   const [month, setMonth] = useState(() => ymOf(todayISO()));
   const [pages, setPages] = useState<PageEntry[]>([]);
-  const [statuses, setStatuses] = useState<Record<string, StatusState>>({});
+  // "con aviso" por carpeta de página (el maquetador dejó una plantilla): se lee de Drive; undefined = aún cargando
+  const [avisos, setAvisos] = useState<Record<string, boolean | undefined>>({});
+  // archivos AVISO… (PDF, JPG, PNG) de cada carpeta de página: se comparan con los que el registro da por colocados
+  const [adNames, setAdNames] = useState<Record<string, string[]>>({});
+  // estado de las páginas según el servidor, por clave `AAAA-MM-DD|NN`; null = servidor sin responder
+  const [summary, setSummary] = useState<Record<string, PageSummary> | null | undefined>(undefined);
+  const [summaryError, setSummaryError] = useState<string | null>(null);
   const [loadingRoot, setLoadingRoot] = useState(true);
   const [loadingPages, setLoadingPages] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -84,28 +102,51 @@ const EditionPicker: React.FC<Props> = ({ rootFolderId, excluded, onOpen, busy }
   // `excluded` suele llegar como array nuevo en cada render: se compara por contenido para no releer Drive
   const excludedKey = excluded.join('\u0001');
   useEffect(() => {
-    if (!editionId) { setPages([]); setStatuses({}); return; }
+    if (!editionId) { setPages([]); setAvisos({}); setAdNames({}); return; }
     let alive = true;
     setLoadingPages(true);
     setError(null);
     setPages([]);
-    setStatuses({});
+    setAvisos({});
+    setAdNames({});
     (async () => {
       const entries = listPageEntries(await listFolders(editionId), excludedKey ? excludedKey.split('\u0001') : []);
       if (!alive) return;
       setPages(entries);
       setLoadingPages(false);
       const openable = entries.filter(p => !p.excluded);
-      setStatuses(Object.fromEntries(openable.map(p => [p.id, 'cargando' as const])));
       await mapLimit(openable, STATUS_CONCURRENCY, async p => {
-        let st: StatusState;
-        try { st = pageStatusFromFiles(await listFilesInFolder(p.id)); } catch { st = 'desconocido'; }
-        if (alive) setStatuses(prev => ({ ...prev, [p.id]: st }));
+        let aviso: boolean | undefined;
+        let ads: string[] = [];
+        try { const files = await listFilesInFolder(p.id); aviso = pageHasAviso(null, files); ads = adFiles(files).map(f => f.name); } catch { aviso = undefined; }
+        if (alive) { setAvisos(prev => ({ ...prev, [p.id]: aviso ?? false })); setAdNames(prev => ({ ...prev, [p.id]: ads })); }
       });
     })().catch(err => { if (alive) setError(`No se pudieron leer las páginas: ${err.message}`); })
       .finally(() => { if (alive) setLoadingPages(false); });
     return () => { alive = false; };
   }, [editionId, excludedKey]);
+
+  // Estado de la edición en el servidor: al elegirla y cada pocos segundos
+  const editionIso = edition?.iso ?? '';
+  useEffect(() => {
+    if (!editionIso) { setSummary(undefined); return; }
+    let alive = true;
+    setSummary(undefined);
+    setSummaryError(null);
+    const load = async () => {
+      try {
+        const r = await pagesApi.summary(editionIso);
+        if (alive) { setSummary(Object.fromEntries(r.pages.map(p => [p.key, p]))); setSummaryError(null); }
+      } catch (e) {
+        if (!alive) return;
+        setSummary(prev => prev ?? null);
+        setSummaryError(e instanceof ApiError && (e.status === 401 || e.status === 403) ? e.message : 'No se pudo leer el estado de las páginas del servidor.');
+      }
+    };
+    void load();
+    const t = window.setInterval(() => { if (document.visibilityState !== 'hidden') void load(); }, SUMMARY_POLL_MS);
+    return () => { alive = false; window.clearInterval(t); };
+  }, [editionIso]);
 
   const byIso = useMemo(() => {
     const m = new Map<string, EditionFolder>();
@@ -129,6 +170,9 @@ const EditionPicker: React.FC<Props> = ({ rootFolderId, excluded, onOpen, busy }
       {rootName && <p className="text-xs text-gray-500 mb-3" data-testid="edition-root">Carpeta: <strong>{rootName}</strong></p>}
       {error && (
         <div className="mb-3 bg-red-50 text-red-600 text-sm p-2 rounded-lg flex items-center gap-2"><AlertCircle size={14} />{error}</div>
+      )}
+      {summaryError && (
+        <div className="mb-3 bg-amber-50 text-amber-800 text-sm p-2 rounded-lg flex items-center gap-2" data-testid="summary-error"><AlertCircle size={14} />{summaryError}</div>
       )}
       {loadingRoot ? (
         <div className="flex items-center gap-2 text-sm text-gray-500"><Loader2 className="animate-spin" size={16} /> Buscando ediciones…</div>
@@ -213,18 +257,41 @@ const EditionPicker: React.FC<Props> = ({ rootFolderId, excluded, onOpen, busy }
                     <span className="text-xs italic shrink-0">fuera de la app</span>
                   </div>
                 ) : (
-                  <button
-                    key={p.id}
-                    data-testid={`page-${p.number}`}
-                    onClick={() => onOpen(p, edition)}
-                    disabled={busy}
-                    className="flex items-center gap-3 px-3 py-2 rounded-lg bg-white border border-gray-200 hover:border-indigo-400 hover:bg-indigo-50 text-left transition-colors disabled:opacity-50"
-                  >
-                    <FileText size={16} className="text-indigo-500 shrink-0" />
-                    <span className="font-black text-indigo-700 tabular-nums w-7">{String(p.number).padStart(2, '0')}</span>
-                    <span className="text-sm font-medium text-gray-800 truncate flex-1">{p.section}</span>
-                    <span className="shrink-0"><StatusBadge s={statuses[p.id] ?? 'cargando'} /></span>
-                  </button>
+                  <div key={p.id} className="flex items-stretch gap-2" data-testid={`row-${p.number}`}>
+                    <button
+                      data-testid={`page-${p.number}`}
+                      onClick={() => onOpen(p, edition)}
+                      disabled={busy}
+                      className="flex-1 min-w-0 flex items-center gap-3 px-3 py-2 rounded-lg bg-white border border-gray-200 hover:border-indigo-400 hover:bg-indigo-50 text-left transition-colors disabled:opacity-50"
+                    >
+                      <FileText size={16} className="text-indigo-500 shrink-0" />
+                      <span className="font-black text-indigo-700 tabular-nums w-7">{String(p.number).padStart(2, '0')}</span>
+                      <span className="text-sm font-medium text-gray-800 truncate flex-1">{p.section}</span>
+                      <span className="shrink-0">
+                        <StatusBadge
+                          state={summary === undefined ? 'cargando' : summary === null ? 'desconocido' : pageStateFromSummary(summary?.[pageDraftKey(edition.iso, p.number)])}
+                          aviso={avisos[p.id] === undefined ? (summary?.[pageDraftKey(edition.iso, p.number)]?.con_aviso ? true : 'cargando') : pageHasAviso(summary?.[pageDraftKey(edition.iso, p.number)], null) || avisos[p.id]!}
+                        />
+                      </span>
+                    </button>
+                    {onLayout && (() => {
+                      const left = summary === undefined || summary === null ? 0 : pendingAds((adNames[p.id] ?? []).map(name => ({ id: name, name })), summary?.[pageDraftKey(edition.iso, p.number)]?.avisos).length;
+                      return (
+                        <div className="shrink-0 flex items-center gap-2">
+                          {left > 0 && <Chip testid={`avisos-pendientes-${p.number}`} tone="text-orange-700 bg-orange-50 border-orange-300">{pendingAdsText(left)}</Chip>}
+                          <button
+                            data-testid={`layout-${p.number}`}
+                            onClick={() => onLayout(p, edition)}
+                            disabled={busy}
+                            title="Colocar avisos y mover marcos de esta página"
+                            className="flex items-center gap-1.5 px-3 rounded-lg bg-fuchsia-600 hover:bg-fuchsia-700 text-white text-sm font-semibold disabled:opacity-50"
+                          >
+                            <LayoutTemplate size={15} /> Maquetar
+                          </button>
+                        </div>
+                      );
+                    })()}
+                  </div>
                 ))}
               </div>
             )

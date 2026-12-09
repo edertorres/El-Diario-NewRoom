@@ -439,7 +439,8 @@ export class IDMLEngine {
             ['image', 'pdf', 'eps', 'importedpage'].includes(this.getLocalName(n))
           );
 
-          if (imageContent) {
+          // Un aviso que colocó el maquetador (etiqueta AVISO_…) es publicidad ya puesta, no una foto que los redactores rellenen
+          if (imageContent && !/^AVISO_/i.test(label || '')) {
             const linkNode = Array.from(imageContent.getElementsByTagName("*")).find(n => this.getLocalName(n) === 'link');
             const uri = linkNode ? (linkNode as Element).getAttribute("LinkResourceURI") || "" : "";
             imageFrames.push({
@@ -1039,7 +1040,14 @@ export class IDMLEngine {
   /** Clave de los ajustes que se impone a la siguiente `loadFile` (borrador de una página de edición); null = la de la plantilla (nombre + tamaño). */
   private fitsScope: string | null = null;
   setFitsScope(key: string | null) { this.fitsScope = key; }
-  setCopyfits(fits: Record<string, StoryFit>): void { this.fits = { ...fits }; saveFits(this.fitsKey, this.fits); }
+  /** Observador de los cambios de ajustes (los guarda en el servidor cuando la página vive allí). `silent` los aplica sin avisarle (ajustes que vienen del servidor). */
+  private fitsObserver: ((fits: Record<string, StoryFit>) => void) | null = null;
+  setFitsObserver(fn: ((fits: Record<string, StoryFit>) => void) | null) { this.fitsObserver = fn; }
+  setCopyfits(fits: Record<string, StoryFit>, opts: { silent?: boolean } = {}): void {
+    this.fits = { ...fits };
+    saveFits(this.fitsKey, this.fits);
+    if (!opts.silent) this.fitsObserver?.({ ...this.fits });
+  }
   getCopyfits(): Record<string, StoryFit> { return { ...this.fits }; }
 
   /** Estilo de párrafo de cuerpo del documento (el de la historia TEXTO… más larga), para derivar el diseño por defecto de las tablas. */

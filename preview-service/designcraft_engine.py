@@ -1281,7 +1281,8 @@ def _image_frames(idml_path: Path, inspect: dict, sp_pages: List[dict]) -> List[
     """Marcos de imagen etiquetados: [{label, frameId, page, bounds}] (bounds relativos a la página, en pt).
     Se casan por geometría con los objetos de DesignCraft (los ids no coinciden con los del IDML)."""
     try:
-        items = [it for it in _idml_labeled_items(idml_path) if it.get("graphic")]
+        # los avisos que colocó el maquetador (AVISO_…) son publicidad ya puesta, no fotos que se rellenen
+        items = [it for it in _idml_labeled_items(idml_path) if it.get("graphic") and not it["label"].upper().startswith("AVISO_")]
         if not items:
             return []
         dc_items = _dc_items(inspect)

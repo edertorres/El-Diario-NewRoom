@@ -40,6 +40,24 @@ Respuesta:
 ### `GET /assets/{jobId}/{file}`
 Sirve `page-NNN.png` o `document.pdf` de un job. Los jobs se eliminan a los 10 minutos (404 después).
 
+### Páginas de la edición (`pages_store.py`)
+La página vive en el servidor: textos por nota (con `version`), ajustes de "Ajustar", fotos y estado de envío. SQLite en modo WAL en `database/pages.db`; las fotos en `uploads/pages/<clave>/`.
+Todas las rutas piden `Authorization: Bearer <access token de Google>` (se valida contra userinfo, con caché de 5 min). Clave de página: `AAAA-MM-DD|NN`.
+
+| Ruta | Qué hace |
+| --- | --- |
+| `GET /pages/{key}` | registro completo (`exists`, notas, bloqueos, fotos, `seq`, `me`) |
+| `PUT /pages/{key}` | crea la página o cambia metadatos (`template_source`, `con_aviso`, carpetas) |
+| `PUT /pages/{key}/stories/{label}` | guarda texto y/o ajuste con `base_version`: 409 si cambió (trae `current`), 423 si otra persona la tiene bloqueada |
+| `POST` / `DELETE /pages/{key}/locks/{label}` | toma o renueva (90 s) / suelta el bloqueo de la nota |
+| `GET /pages/{key}/changes?since=<seq>` | notas cambiadas, bloqueos vigentes y fotos (sondeo) |
+| `POST` / `GET` / `DELETE /pages/{key}/images/{label}` | foto de una etiqueta (multipart, máx. 25 MB) |
+| `POST /pages/{key}/sent` | marca la página como enviada a diagramación |
+| `GET /editions/{AAAA-MM-DD}/summary` | estado de las páginas de la edición (planillo) |
+
+Variables de entorno: `ALLOWED_EMAILS` y `ALLOWED_EMAIL_DOMAINS` (listas separadas por comas; si ninguna está definida entra cualquier cuenta de Google válida; 403 si el correo no está) y, solo para pruebas, `GOOGLE_USERINFO_URL` (userinfo simulado).
+En producción hay que montar `/app/database` (base de datos) y `/app/uploads` (fotos) como volúmenes para que sobrevivan a un redeploy.
+
 ### Otros
 `GET /health`, `POST /logs`, `GET /logs`, `GET /logs/export`.
 

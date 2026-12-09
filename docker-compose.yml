@@ -25,6 +25,7 @@ services:
     volumes:
       - ./preview-service/app.py:/app/app.py
       - ./preview-service/designcraft_engine.py:/app/designcraft_engine.py
+      - ./preview-service/pages_store.py:/app/pages_store.py
     env_file:
       - .env
     restart: unless-stopped

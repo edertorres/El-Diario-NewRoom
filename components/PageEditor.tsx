@@ -1,6 +1,6 @@
 import React, { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { IntertitleRule } from '../utils/textMarkup';
-import { ChevronLeft, ChevronRight, ZoomIn, ZoomOut, Eye, EyeOff, RefreshCw, Loader2, AlertCircle, CornerDownRight, ImagePlus, Replace, X, Maximize2, Minimize2, Camera, Crosshair, AlignJustify, Columns2 } from 'lucide-react';
+import { ChevronLeft, ChevronRight, ZoomIn, ZoomOut, Eye, EyeOff, RefreshCw, Loader2, AlertCircle, CornerDownRight, ImagePlus, Replace, X, Maximize2, Minimize2, Camera, Crosshair, AlignJustify, Columns2, Lock } from 'lucide-react';
 import { AnalysisResult, FrameAnalysis, IDMLStory, UploadedImage } from '../types';
 import { assetUrl, previewTexts, analyzeIdml, copyfitStories } from '../services/previewApi';
 import { fitParaMeta } from '../utils/staleFit';
@@ -16,6 +16,8 @@ import { GalleyEditor, type GalleyOption } from './GalleyEditor';
 import { AnchoredBar, PhotoBar, TextBar } from './FloatingBars';
 import { BalanceBadge, PPI_STYLE, type FitState } from './FrameControls';
 import { OversetTextarea } from './OversetTextarea';
+import { SaveIndicator } from './SaveIndicator';
+import type { PageSync } from '../services/pageSync';
 import { oversetView, oversetTitle } from '../utils/overset';
 import { getShowOverlays, setShowOverlays, getGalleySplit, setGalleySplit } from '../utils/typography';
 import { frameMode, clampSplit, zoomForFrame, scrollToCenter, fontPxForScale, GALLEY_STEP, MAX_FRAME_ZOOM } from '../utils/editorLayout';
@@ -72,6 +74,8 @@ interface PageEditorProps {
     /** Pantalla completa del editor (la gestiona el contenedor con la Fullscreen API): la barra de herramientas se compacta. */
     fullscreen?: boolean;
     onToggleFullscreen?: () => void;
+    /** Página compartida en el servidor: bloqueos por nota ("En uso por …"), textos ajenos que llegan y bloqueo de la nota que se edita. */
+    collab?: PageSync;
     className?: string;
 }
 
@@ -115,6 +119,23 @@ const useDraft = (store: DraftStore, label: string): string => {
         () => store.get(key),
     );
 };
+
+/** Quién tiene la nota bloqueada (null: libre o mía): solo ese marco se repinta al cambiar. */
+const useLock = (store: DraftStore, label: string): string | null => {
+    const key = normalizeTag(label);
+    return useSyncExternalStore(
+        useCallback((fn: () => void) => store.subscribe(key, fn), [store, key]),
+        () => store.lockedBy(key),
+    );
+};
+
+/** Insignia "En uso por Ana" de un marco o de la galera. */
+const LockBadge: React.FC<{ who: string; className?: string }> = ({ who, className = '' }) => (
+    <span data-testid="lock-badge" data-ov role="status"
+        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500 text-white text-[10px] leading-none font-black shadow whitespace-nowrap ${className}`}>
+        <Lock size={10} /> En uso por {who}
+    </span>
+);
 
 /** Manejadores estables (con identidad fija) que comparten los marcos memoizados. */
 interface BoxHandlers {
@@ -234,6 +255,7 @@ const TextBox = memo<{
     const f = r.frame;
     const key = `text:${normalizeTag(f.label)}`;
     const text = useDraft(store, f.label);
+    const lockedBy = useLock(store, f.label);
     const st = withRenderOverset(classifyCount(text, f.capacityChars, f.capacityWords, fillThreshold, isEstimated(text, renderedText), isLeyendaLabel(f.label)), f);
     const ov = useMemo(() => oversetView(f, text, renderedText, isLeyendaLabel(f.label)), [f, text, renderedText]);
     const style2 = STATE_STYLE[st.state];
@@ -252,8 +274,10 @@ const TextBox = memo<{
                 ${hover && !isSel ? 'bg-indigo-500/10 outline outline-2 outline-indigo-400' : ''}
                 ${inGalley ? 'ring-4 ring-indigo-500 ring-offset-1 border-2 border-solid' : ''}`}
         >
+            {lockedBy && <LockBadge who={lockedBy} className="absolute left-0 -top-3.5 z-30" />}
             {isSel && !inGalley ? (
                 <OversetTextarea
+                    readOnly={!!lockedBy}
                     text={text}
                     highlightFrom={ov?.from}
                     approx={ov?.approx}
@@ -263,7 +287,7 @@ const TextBox = memo<{
                     placeholder={placeholder}
                     spellCheck
                     lang="es"
-                    aria-label={`Texto de ${f.label}`}
+                    aria-label={`Texto de ${f.label}${lockedBy ? ` (en uso por ${lockedBy}, solo lectura)` : ''}`}
                     title={`${f.label} · Esc deselecciona · Mayús+Intro: salto de línea dentro del párrafo (↵) · Ctrl+clic (o repetir el clic) elige el marco de debajo · doble clic o Ctrl+Intro: galera (notas) o barra de herramientas (marcos cortos) · F6: barra de herramientas`}
                     data-edit-key={key}
                     onDoubleClick={() => h.openGalley('text', f.label)}
@@ -519,6 +543,7 @@ const GalleyHost: React.FC<FrameTextProps & {
     fitCtl?: FitControl; style?: React.CSSProperties; className?: string;
 }> = ({ frame, store, renderedTexts, fillThreshold, aiConfig, onChange, intertitleRule, options, onSelectLabel, onClose, placeholder, forcedBreak, fitCtl, style, className }) => {
     const text = useDraft(store, frame.label);
+    const lockedBy = useLock(store, frame.label);
     useSyncExternalStore(store.subscribeAll, () => store.version); // el ajuste se descarta al editar
     const hasFit = !!store.getFit(normalizeTag(frame.label));
     const approx = !!store.getStaleFit(normalizeTag(frame.label));
@@ -538,15 +563,16 @@ const GalleyHost: React.FC<FrameTextProps & {
             onFit: () => fitCtl.onFit(frame.label), onUndo: () => fitCtl.onUndo(frame.label) }
         : undefined;
     return <GalleyEditor label={frame.label} options={options} onSelectLabel={onSelectLabel} onClose={onClose}
-        text={text} onTextChange={t => onChange(frame.label, t)} placeholder={placeholder} forcedBreak={forcedBreak}
+        text={text} onTextChange={t => onChange(frame.label, t)} placeholder={placeholder} forcedBreak={forcedBreak} lockedBy={lockedBy}
         status={statusFor(text, frame, renderedTexts, fillThreshold)} overset={oversetView(frame, text, renderedTextOf(renderedTexts, frame.label), isLeyendaLabel(frame.label))}
         fillThreshold={fillThreshold} aiConfig={aiConfig} intertitleRule={intertitleRule} gaps={frame.gaps} tableOverset={frame.tableOverset} breaks={fitCtl?.bodyOk && !isLeyendaLabel(frame.label) ? frame.breaks ?? undefined : undefined} breaksApprox={isEstimated(text, renderedTextOf(renderedTexts, frame.label))} fit={fit} balanceHint={hint} style={style} className={className} />;
 };
 
 const TextBarHost: React.FC<FrameTextProps & { place: React.ComponentProps<typeof TextBar>['place'] }> = ({ frame, store, renderedTexts, fillThreshold, aiConfig, onChange, intertitleRule, place }) => {
     const text = useDraft(store, frame.label);
+    const lockedBy = useLock(store, frame.label);
     const key = `text:${normalizeTag(frame.label)}`;
-    return <TextBar label={frame.label} text={text} status={statusFor(text, frame, renderedTexts, fillThreshold)}
+    return <TextBar label={frame.label} text={text} lockedBy={lockedBy} status={statusFor(text, frame, renderedTexts, fillThreshold)}
         overset={oversetView(frame, text, renderedTextOf(renderedTexts, frame.label), isLeyendaLabel(frame.label))}
         fillThreshold={fillThreshold} aiConfig={aiConfig} intertitleRule={intertitleRule ?? null} place={place}
         onChange={t => onChange(frame.label, t)} getTextarea={() => document.querySelector<HTMLTextAreaElement>(`textarea[data-edit-key="${key}"]`)} />;
@@ -558,7 +584,7 @@ const TextBarHost: React.FC<FrameTextProps & { place: React.ComponentProps<typeo
 
 export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function PageEditor({
     analysis, stories, renderedTexts, onTextsChange, buildPayload, buildStories, initialFits, onFitsChange, onAnalysis, placeholders, forcedBreakLabels, focusRequest, images = [], renderedImagesSig = '',
-    onAssignImage, onRemoveImage, aiConfig, fillThreshold = 0.9, fullscreen = false, onToggleFullscreen, className = '',
+    onAssignImage, onRemoveImage, aiConfig, fillThreshold = 0.9, fullscreen = false, onToggleFullscreen, collab, className = '',
 }, ref) {
     const [pageIdx, setPageIdx] = useState(0);
     const [zoom, setZoom] = useState(1);
@@ -954,10 +980,31 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
     // Escribir: solo toca el borrador local y programa la propagación y el refresco (sin repintar el editor)
     const handleChange = useCallback((label: string, raw: string) => {
         const text = sanitizePlainText(raw);
+        if (store.lockedBy(normalizeTag(label))) return; // otra persona la tiene: solo lectura
         if (!store.set(normalizeTag(label), text)) return;
         sync.schedule(label, text);
         refreshTimer.trigger();
     }, [store, sync, refreshTimer]);
+
+    // Página compartida en el servidor: bloqueos ajenos (solo lectura), textos que llegan de otra persona y bloqueo de la nota activa
+    useEffect(() => {
+        if (!collab) return;
+        const applyLocks = () => {
+            const next: Record<string, string> = {};
+            for (const [k, l] of Object.entries<{ name?: string | null; email: string }>(collab.getLocks())) next[k] = l.name || l.email;
+            store.setLocks(next);
+        };
+        applyLocks();
+        const offLocks = collab.subscribeLocks(applyLocks);
+        const offRemote = collab.onRemote(items => {
+            for (const it of items) { const k = normalizeTag(it.label); store.set(k, it.text); store.loadFit(k, it.fit as StoryFit | null); }
+            refreshTimer.trigger();
+        });
+        return () => { offLocks(); offRemote(); store.setLocks({}); };
+    }, [collab, store, refreshTimer]);
+    const activeLockLabel = galleyLabel ?? (selected?.kind === 'text' ? selected.label : null);
+    useEffect(() => { collab?.setActive(activeLockLabel); }, [collab, activeLockLabel]);
+    useEffect(() => () => { collab?.setActive(null); }, [collab]);
 
     // Propuestas de los escalones B (intertítulo) y C (IA a medida) cuando Ajustar no basta
     const fitFramesRef = useRef<(labels: string[]) => Promise<void>>(async () => {});
@@ -1279,6 +1326,7 @@ export const PageEditor = forwardRef<PageEditorHandle, PageEditorProps>(function
                 )}
 
                 <div className="flex items-center gap-3">
+                    {collab && <SaveIndicator sync={collab} actions />}
                     {notice && (
                         <span className="flex items-center gap-1.5 text-xs font-bold text-amber-700" role="alert"><AlertCircle size={13} /> {notice}</span>
                     )}

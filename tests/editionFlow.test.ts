@@ -6,6 +6,7 @@ import {
   parseEditionFolderName, parsePageFolderName, isExcludedSection, parseExcludedList, listEditions, defaultEdition, listPages,
   pickTemplateFile, templateCandidates, listPageEntries, mapLimit, monthGrid, shiftMonth, pageStatusFromFiles, detectNewerTemplate, isFinalName, pageBaseName, pageTemplateFileName, pageExportNames,
   pageDraftKey, pageFitsKey, folioFromPage, loadPageText, savePageText, MAX_PAGE_DRAFTS, diffLayouts, markFitsStale,
+  pageStateFromSummary, pageHasAviso,
 } from '../utils/editionFlow.ts';
 import { loadFits, saveFits } from '../utils/fitStore.ts';
 
@@ -181,5 +182,23 @@ const mem = () => { const m = new Map<string, string>(); return { m, getItem: (k
   const fits = markFitsStale({ TEXTO1: { hash: 'abc' }, TITULO: { hash: 'def' } }, ['TEXTO1']);
   assert.notEqual(fits.TEXTO1.hash, 'abc');
   assert.equal(fits.TITULO.hash, 'def');
+}
+// ---- estados del planillo con el resumen del servidor
+{
+  const base = { has_content: false, editing: [] as string[], sent_at: null as number | null, unsent: false, con_aviso: false };
+  assert.deepEqual(pageStateFromSummary(undefined), { kind: 'sin-empezar' }, 'sin registro = sin empezar');
+  assert.deepEqual(pageStateFromSummary({ ...base }), { kind: 'sin-empezar' }, 'registro vacío (solo se abrió) = sin empezar');
+  assert.deepEqual(pageStateFromSummary({ ...base, has_content: true, unsent: true }), { kind: 'sin-enviar', sentAt: undefined }, 'con texto y nunca enviada');
+  assert.deepEqual(pageStateFromSummary({ ...base, has_content: true, editing: ['Ana', 'Beto'], unsent: true }), { kind: 'en-edicion', who: ['Ana', 'Beto'] }, 'quién la edita');
+  assert.deepEqual(pageStateFromSummary({ ...base, has_content: true, sent_at: 1000 }), { kind: 'enviada', sentAt: 1000 });
+  assert.deepEqual(pageStateFromSummary({ ...base, has_content: true, sent_at: 1000, unsent: true }), { kind: 'sin-enviar', sentAt: 1000 }, 'cambios después de enviar');
+  assert.equal(pageStateFromSummary({ ...base, has_content: true, sent_at: 1000, editing: ['Ana'] }).kind, 'en-edicion', 'editar de nuevo una enviada');
+  // con aviso: plantilla del maquetador en la carpeta (no basta un _final) o registro con plantilla de carpeta
+  const f = (name: string) => ({ id: name, name, modifiedTime: '2026-12-03T10:00:00Z' });
+  assert.equal(pageHasAviso(null, [f('07_ES_NOTICIA.designcraft')]), true);
+  assert.equal(pageHasAviso(null, [f('07_ES_NOTICIA_final.designcraft')]), false);
+  assert.equal(pageHasAviso(null, []), false);
+  assert.equal(pageHasAviso({ con_aviso: true }, []), true);
+  assert.equal(pageHasAviso(undefined, null), false);
 }
 console.log('editionFlow.test.ts OK');

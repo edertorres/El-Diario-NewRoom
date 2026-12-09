@@ -1,6 +1,6 @@
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { AppMode, IDMLStory, IDMLSpread, DriveConfig } from './types';
+import { AppMode, IDMLStory, IDMLSpread, DriveConfig, UploadedImage } from './types';
 import StoryMapper from './components/StoryMapper';
 import GoogleAuthButton from './components/GoogleAuthButton';
 import TemplateGallery, { TemplateOrigin } from './components/TemplateGallery';
@@ -9,14 +9,19 @@ import PageFolderBar from './components/PageFolderBar';
 import { UserManual } from './components/UserManual';
 import { NextcloudAuthModal } from './components/NextcloudAuthModal';
 import { idmlEngine } from './services/idmlEngine';
+import LayoutEditor from './components/LayoutEditor';
 import { convertDesigncraft, convertIdmlToDesigncraft } from './services/previewApi';
+import { LayoutSession, loadFolderAds } from './services/layoutApi';
 import { getAppConfig, getEditionsRoot, getExcludedSections } from './services/driveService';
 import { parseBatchText } from './utils/tagUtils';
-import { listFilesInFolder, downloadFile, uploadFile } from './services/driveApi';
+import { listFilesInFolder, downloadFile, uploadFile, deleteFile } from './services/driveApi';
 import {
-  PageContext, PageFolder, EditionFolder, pageDraftKey, pageFitsKey, pickTemplateFile, detectNewerTemplate, pageTemplateFileName,
-  pageExportNames, folioFromPage, loadPageText, savePageText, diffLayouts, markFitsStale, type LayoutDiff,
+  PageContext, PageFolder, EditionFolder, pageDraftKey, pageFitsKey, pickTemplateFile, detectNewerTemplate,
+  pageExportNames, folioFromPage, loadPageText, savePageText, diffLayouts, markFitsStale, pageTemplateFileName, type LayoutDiff,
 } from './utils/editionFlow';
+import { loadFits } from './utils/fitStore';
+import { PageSync, ApiError, batchFromStories, planMigration, type PageRecord, type TemplateSource } from './services/pageSync';
+import { pagesApi } from './services/pagesApi';
 import { googleAuth } from './services/googleAuth';
 import { nextcloudAuth } from './services/nextcloudAuth';
 import { storageManager } from './services/storage/StorageManager';
@@ -53,15 +58,27 @@ const App = () => {
 
   // --- Flujo por carpeta de página de la edición ---
   const [pageCtx, setPageCtx] = useState<PageContext | null>(null);
-  // Página elegida que aún no tiene plantilla en su carpeta: se muestra la galería para elegir una
+  // Página elegida que aún no tiene plantilla (ni en el registro del servidor ni en su carpeta): la primera persona la elige en la galería
   const [pendingPage, setPendingPage] = useState<PageContext | null>(null);
-  const [pageOrigin, setPageOrigin] = useState<TemplateOrigin | null>(null);
+  const pendingRemote = useRef<PageRecord | null>(null);
+  // La página vive en el servidor: guardado automático, bloqueos por nota y fotos compartidas
+  const [pageSync, setPageSync] = useState<PageSync | null>(null);
+  const pageSyncRef = useRef<PageSync | null>(null);
+  const [pageImages, setPageImages] = useState<UploadedImage[]>([]);
   const [updateCandidate, setUpdateCandidate] = useState<{ id: string; name: string; modifiedTime?: string } | null>(null);
   const [pageChecking, setPageChecking] = useState(false);
   const [pageUpdating, setPageUpdating] = useState(false);
-  const [pageSavingCopy, setPageSavingCopy] = useState(false);
   const [pageMessage, setPageMessage] = useState<string | null>(null);
   const [layoutReport, setLayoutReport] = useState<(LayoutDiff & { file: string }) | null>(null);
+  // --- Modo maquetador (solo si el servidor da el rol: MAQUETADOR_EMAILS) ---
+  const [isMaquetador, setIsMaquetador] = useState(false);
+  const [layoutCtx, setLayoutCtx] = useState<{
+    page: PageFolder; edition: EditionFolder; session: LayoutSession; baseName: string; adsFailed: string[];
+  } | null>(null);
+  // Página sin plantilla a la que el maquetador va a poner base desde la galería
+  const [layoutPick, setLayoutPick] = useState<{ page: PageFolder; edition: EditionFolder } | null>(null);
+  const [layoutNotice, setLayoutNotice] = useState<string | null>(null);
+  const [pickerKey, setPickerKey] = useState(0);
   const photoLabelsRef = useRef<string[]>([]);
   const spreadsRef = useRef<IDMLSpread[]>([]);
   spreadsRef.current = spreads;
@@ -70,11 +87,21 @@ const App = () => {
   const checkBusy = useRef(false);
   const lastCheckAt = useRef(0);
 
-  // Persistir batchText: el borrador de la página abierta desde carpeta es propio (no se mezcla con el global ni con otras páginas)
+  // Persistir batchText: la página abierta desde carpeta vive en el servidor (PageSync); solo el borrador suelto va a localStorage
   useEffect(() => {
-    if (pageCtx) savePageText(pageCtx.key, batchText);
-    else localStorage.setItem('idml_batch_text', batchText);
+    if (!pageCtx) localStorage.setItem('idml_batch_text', batchText);
   }, [batchText, pageCtx?.key]);
+
+  // Al cerrar la app la página suelta sus bloqueos y guarda lo pendiente
+  useEffect(() => () => { pageSyncRef.current?.dispose(); }, []);
+
+  // Rol de la sesión: solo un maquetador ve el botón «Maquetar»
+  useEffect(() => {
+    if (!isAuthenticated) { setIsMaquetador(false); return; }
+    let alive = true;
+    pagesApi.me().then(me => { if (alive) setIsMaquetador(me.roles.includes('maquetador')); }).catch(() => { if (alive) setIsMaquetador(false); });
+    return () => { alive = false; };
+  }, [isAuthenticated]);
 
   // Sincronizar storageManager con la selección del usuario
   useEffect(() => {
@@ -199,9 +226,13 @@ const App = () => {
   // Salir del flujo por carpeta (carga local, galería normal, demo): vuelve el borrador global y los ajustes por plantilla
   const leavePageFlow = () => {
     if (!pageCtxRef.current && !pendingPage) return;
+    pageSyncRef.current?.dispose();
+    pageSyncRef.current = null;
+    setPageSync(null);
+    setPageImages([]);
+    pendingRemote.current = null;
     setPageCtx(null);
     setPendingPage(null);
-    setPageOrigin(null);
     setUpdateCandidate(null);
     setLayoutReport(null);
     setPageMessage(null);
@@ -221,6 +252,68 @@ const App = () => {
     return idmlEngine.loadFile(file);
   };
 
+  const apiMsg = (e: unknown): string =>
+    e instanceof ApiError ? (e.network ? 'no hay conexión con el servidor de la app' : e.message) : e instanceof Error ? e.message : 'error desconocido';
+
+  /** Abre una plantilla guardada en el registro de la página: la de la carpeta (por id) o la que se eligió de la galería. */
+  const loadRegisteredTemplate = async (src: TemplateSource) => {
+    if (src.kind === 'carpeta') return loadDesigncraftFile(src.id, src.name);
+    if (src.idmlFileId) {
+      const blob = await downloadFile(src.idmlFileId);
+      return idmlEngine.loadFile(new File([blob], `${src.name}.idml`, { type: 'application/vnd.adobe.indesign-idml-package' }));
+    }
+    return loadDesigncraftFile(src.designcraftFileId!, `${src.name}.designcraft`);
+  };
+
+  /**
+   * Termina de abrir una página: conecta con el servidor (textos, ajustes y fotos de todos), recupera lo que quedó sin guardar en
+   * este equipo, sube el borrador local una sola vez si el servidor no tenía nada y entra al editor.
+   */
+  const finishOpenPage = async (a: {
+    ctx: PageContext; remote: PageRecord; result: { stories: IDMLStory[]; spreads: IDMLSpread[] }; templateName: string; category: string;
+    candidate: { id: string; name: string; modifiedTime?: string } | null; message: string | null;
+  }) => {
+    const { ctx, remote } = a;
+    const me = googleAuth.getUser()?.email ?? '';
+    pageSyncRef.current?.dispose();
+    const sync = new PageSync({ key: ctx.key, api: pagesApi, me }, remote);
+    const queued = sync.adoptQueue();
+    const mig = planMigration(remote, loadPageText(ctx.key), loadFits(pageFitsKey(ctx.key)));
+    // ajustes: los del servidor (o, al migrar, los locales que ya cargó el motor)
+    if (!mig) idmlEngine.setCopyfits(Object.fromEntries(Object.entries(remote.stories).filter(([, st]) => st.fit).map(([k, st]) => [k, st.fit as any])), { silent: true });
+    // fotos del servidor
+    const imgs: UploadedImage[] = [];
+    await Promise.all(remote.images.map(async r => {
+      try {
+        const blob = await pagesApi.downloadImage(ctx.key, r.label);
+        const file = new File([blob], r.filename, { type: r.mime || blob.type });
+        sync.adoptImage(r.label, file, r.sha256);
+        imgs.push({ file, customName: r.label, id: `srv-${r.sha256.slice(0, 12)}-${r.label}`, preview: URL.createObjectURL(file) });
+      } catch { sync.forgetImage(r.label); } // se reintenta en el siguiente sondeo
+    }));
+    imgs.sort((x, y) => x.customName.localeCompare(y.customName));
+    setStories(a.result.stories);
+    setSpreads(a.result.spreads);
+    setTemplateName(a.templateName);
+    setTemplateCategory(a.category);
+    setImagesFolderId(ctx.pageFolderId);
+    setBatchText(batchFromStories(remote.stories, { ...(mig?.texts ?? {}), ...queued }));
+    setPageImages(imgs);
+    if (mig) {
+      for (const [label, text] of Object.entries(mig.texts)) sync.setText(label, text);
+      for (const [label, fit] of Object.entries(mig.fits)) sync.setFit(label, fit);
+      void sync.flush().then(() => { if (!sync.hasPending) savePageText(ctx.key, ''); });
+    }
+    pageSyncRef.current = sync;
+    setPageSync(sync);
+    sync.start();
+    setPageCtx(ctx);
+    setUpdateCandidate(a.candidate);
+    setPageMessage(mig ? 'Tu borrador de este equipo se subió al servidor: desde ahora la página queda guardada para todos.' : a.message);
+    setAutoOpenWrite(true);
+    setMode(AppMode.MAPPING);
+  };
+
   const handleOpenPage = async (page: PageFolder, edition: EditionFolder) => {
     setError(null);
     setConvertWarnings([]);
@@ -232,32 +325,46 @@ const App = () => {
         editionId: edition.id, editionName: edition.name, iso: edition.iso, pageFolderId: page.id, pageFolderName: page.name,
         number: page.number, section: page.section, key, source: null,
       };
+      // 1. el registro de la página en el servidor (textos, fotos, plantilla elegida)
+      let remote: PageRecord;
+      try { remote = await pagesApi.getPage(key); }
+      catch (e) { throw new Error(`no se pudo leer la página del servidor (${apiMsg(e)})`); }
       idmlEngine.setFitsScope(pageFitsKey(key));
+      // 2. la plantilla: la registrada; si no hay, la que dejó el maquetador en la carpeta; si no, la elige la primera persona en la galería
       const files = await listFilesInFolder(page.id);
       const pick = pickTemplateFile(files);
-      setUpdateCandidate(null);
       setLayoutReport(null);
-      setPageOrigin(null);
-      if (!pick) {
-        // sin maquetación en la carpeta: se elige plantilla en la galería y se ofrece guardar la copia
+      const src = remote.exists ? remote.template_source ?? null : null;
+      const meta = { edition_folder_id: edition.id, page_folder_id: page.id };
+      if (src?.kind === 'galeria') {
+        const result = await loadRegisteredTemplate(src);
+        await finishOpenPage({ ctx: base, remote, result, templateName: src.name, category: src.category ?? edition.name, candidate: pick ? sourceOf(pick.file) : null, message: null });
+        return;
+      }
+      let chosen: { id: string; name: string; modifiedTime?: string } | null = null;
+      let result: Awaited<ReturnType<typeof loadDesigncraftFile>> | null = null;
+      if (src?.kind === 'carpeta') {
+        try { result = await loadRegisteredTemplate(src); chosen = { id: src.id, name: src.name, modifiedTime: src.modifiedTime }; } catch { result = null; }
+      }
+      if (!result && pick) {
+        result = await loadDesigncraftFile(pick.file.id, pick.file.name);
+        chosen = sourceOf(pick.file);
+        remote = await pagesApi.putPage(key, { ...meta, template_source: { kind: 'carpeta', id: chosen.id, name: chosen.name, modifiedTime: chosen.modifiedTime }, con_aviso: true });
+      }
+      if (!result || !chosen) {
+        // sin plantilla registrada ni en la carpeta: la primera persona elige en la galería y su elección queda guardada
+        pendingRemote.current = remote;
         setPendingPage(base);
         setPageMessage(null);
         setShowTemplateGallery(true);
         return;
       }
-      const result = await loadDesigncraftFile(pick.file.id, pick.file.name);
-      setStories(result.stories);
-      setSpreads(result.spreads);
-      setTemplateName(pick.file.name.replace(/\.designcraft$/i, ''));
-      setTemplateCategory(edition.name);
-      setImagesFolderId(page.id);
-      setBatchText(loadPageText(key));
-      setPageCtx({ ...base, source: sourceOf(pick.file) });
-      setPageMessage(pick.others.length
-        ? `Había ${pick.others.length + 1} maquetaciones en la carpeta; se abrió la más reciente (${pick.file.name}). Las otras: ${pick.others.map(f => f.name).join(', ')}.`
-        : null);
-      setAutoOpenWrite(true);
-      setMode(AppMode.MAPPING);
+      if (remote.page_folder_id !== page.id) void pagesApi.putPage(key, meta).catch(() => {});
+      const newer = detectNewerTemplate(chosen, files);
+      await finishOpenPage({
+        ctx: { ...base, source: chosen }, remote, result, templateName: chosen.name.replace(/\.designcraft$/i, ''), category: edition.name,
+        candidate: newer ? sourceOf(newer) : null, message: null,
+      });
     } catch (err) {
       idmlEngine.setFitsScope(null);
       setError(`No se pudo abrir la página: ${err instanceof Error ? err.message : 'error desconocido'}`);
@@ -322,6 +429,8 @@ const App = () => {
       setSpreads(result.spreads);
       setPageCtx({ ...ctx, source: sourceOf(cand) });
       setUpdateCandidate(null);
+      // todos los que abran la página después usan esta versión
+      void pagesApi.putPage(ctx.key, { template_source: { kind: 'carpeta', id: cand.id, name: cand.name, modifiedTime: cand.modifiedTime }, con_aviso: true }).catch(() => {});
       setLayoutReport({ ...diff, file: cand.name });
       setPageMessage(null);
     } catch (err) {
@@ -331,54 +440,108 @@ const App = () => {
     }
   };
 
-  const handleSavePageCopy = async () => {
-    const ctx = pageCtxRef.current;
-    if (!ctx || !pageOrigin) return;
-    setPageSavingCopy(true);
-    setPageMessage(null);
+  // --- Modo maquetador ---------------------------------------------------------------------------------------------
+  /** El .designcraft base de una página: el registrado, el de la carpeta o (por id de Drive) el elegido de la galería. */
+  const layoutBaseBlob = async (src: { kind: 'carpeta'; id: string; name: string } | { kind: 'galeria'; name: string; idmlFileId?: string; designcraftFileId?: string }): Promise<Blob> => {
+    if (src.kind === 'carpeta') return downloadFile(src.id);
+    if (src.designcraftFileId) return downloadFile(src.designcraftFileId);
+    if (src.idmlFileId) {
+      const idml = await downloadFile(src.idmlFileId);
+      return (await convertIdmlToDesigncraft(new File([idml], `${src.name}.idml`))).designcraft;
+    }
+    throw new Error('la plantilla de la galería no tiene archivo');
+  };
+
+  const startLayout = async (page: PageFolder, edition: EditionFolder, base?: { blob: Blob; name: string }) => {
+    setError(null);
+    setLayoutNotice(null);
+    setIsLoading(true);
     try {
-      // si mientras tanto apareció una maquetación en la carpeta, no se pisa
-      const files = await listFilesInFolder(ctx.pageFolderId);
-      const existing = pickTemplateFile(files);
-      if (existing) {
-        setUpdateCandidate(sourceOf(existing.file));
-        setPageMessage('La carpeta ya tiene una maquetación (no se guardó tu copia para no pisarla). Pulsa "Actualizar maquetación" para usarla.');
-        return;
+      let chosen = base ?? null;
+      if (!chosen) {
+        const key = pageDraftKey(edition.iso, page.number);
+        const remote = await pagesApi.getPage(key).catch(() => null);
+        const files = await listFilesInFolder(page.id);
+        const src = remote?.exists ? remote.template_source ?? null : null;
+        if (src) { try { chosen = { blob: await layoutBaseBlob(src), name: src.name.replace(/\.designcraft$/i, '') }; } catch { chosen = null; } }
+        if (!chosen) {
+          const pick = pickTemplateFile(files);
+          if (pick) chosen = { blob: await downloadFile(pick.file.id), name: pick.file.name.replace(/\.designcraft$/i, '') };
+        }
+        if (!chosen) { setLayoutPick({ page, edition }); setShowTemplateGallery(true); return; }
       }
-      let dc: Blob;
-      if (pageOrigin.designcraftFileId) dc = await downloadFile(pageOrigin.designcraftFileId);
-      else {
-        const idml = await downloadFile(pageOrigin.idmlFileId);
-        dc = (await convertIdmlToDesigncraft(new File([idml], `${pageOrigin.name}.idml`))).designcraft;
-      }
-      const name = pageTemplateFileName(ctx.number, ctx.section);
-      const saved = await uploadFile(dc, name, ctx.pageFolderId);
-      setPageCtx({ ...ctx, source: { id: saved.id, name: saved.name || name, modifiedTime: saved.modifiedTime ?? new Date().toISOString() } });
-      setPageOrigin(null);
-      setPageMessage(`Copia guardada en la carpeta de la página: ${name}. El maquetador puede abrirla y ajustarla.`);
+      const { ads, failed } = await loadFolderAds(page.id);
+      const session = new LayoutSession(chosen.blob, ads, pageDraftKey(edition.iso, page.number));
+      setLayoutCtx({ page, edition, session, baseName: chosen.name, adsFailed: failed });
+      setMode(AppMode.LAYOUT);
     } catch (err) {
-      setPageMessage(`No se pudo guardar la copia: ${err instanceof Error ? err.message : 'error desconocido'}`);
+      setError(`No se pudo abrir el modo maquetador: ${apiMsg(err)}`);
     } finally {
-      setPageSavingCopy(false);
+      setIsLoading(false);
     }
   };
 
+  /** Guarda la maquetación: sube `NN_SECCION.designcraft` a la carpeta (sustituye al anterior) y actualiza el registro de la página. */
+  const saveLayout = async (blob: Blob, placed: string[]) => {
+    const lc = layoutCtx;
+    if (!lc) return;
+    const name = pageTemplateFileName(lc.page.number, lc.page.section);
+    const uploaded = await uploadFile(blob, name, lc.page.id);
+    try {
+      const old = (await listFilesInFolder(lc.page.id)).filter((f: any) => f.name === name && f.id !== uploaded.id);
+      await Promise.all(old.map((f: any) => deleteFile(f.id).catch(() => {})));
+    } catch { /* la nueva es la más reciente: es la que se abre aunque quede una copia */ }
+    await pagesApi.putPage(pageDraftKey(lc.edition.iso, lc.page.number), {
+      edition_folder_id: lc.edition.id, page_folder_id: lc.page.id,
+      template_source: { kind: 'carpeta', id: uploaded.id, name, modifiedTime: uploaded.modifiedTime },
+      con_aviso: true, avisos: placed,
+    });
+    setLayoutCtx(null);
+    setPickerKey(k => k + 1);
+    setMode(AppMode.UPLOAD);
+    setLayoutNotice(`Maquetación guardada: ${name} en la carpeta ${lc.page.name}${placed.length ? ` (${placed.length} ${placed.length === 1 ? 'aviso' : 'avisos'})` : ''}. Los redactores la reciben con «Actualizar maquetación».`);
+  };
+
+  const exitLayout = () => { setLayoutCtx(null); setMode(AppMode.UPLOAD); };
+
   const handleTemplateSelected = (selectedStories: IDMLStory[], selectedSpreads: IDMLSpread[], selectedTemplateName: string, selectedCategoryName: string, folderId?: string, origin?: TemplateOrigin) => {
+    setShowTemplateGallery(false);
+    if (layoutPick) {
+      // base elegida de la galería para maquetar una página sin plantilla: se usa el archivo de la galería (no se registra hasta guardar)
+      const lp = layoutPick;
+      setLayoutPick(null);
+      if (!origin) { setError('No se pudo identificar el archivo de la plantilla elegida.'); return; }
+      void (async () => {
+        try {
+          const blob = await layoutBaseBlob({ kind: 'galeria', name: origin.name, idmlFileId: origin.idmlFileId, designcraftFileId: origin.designcraftFileId });
+          await startLayout(lp.page, lp.edition, { blob, name: origin.name });
+        } catch (err) { setError(`No se pudo abrir la plantilla elegida: ${apiMsg(err)}`); }
+      })();
+      return;
+    }
     setStories(selectedStories);
     setSpreads(selectedSpreads);
-    setShowTemplateGallery(false);
     if (pendingPage) {
-      // plantilla elegida para una página sin maquetación: borrador propio de la página y copia pendiente de guardar
-      setTemplateName(selectedTemplateName);
-      setTemplateCategory(pendingPage.editionName);
-      setImagesFolderId(pendingPage.pageFolderId);
-      setBatchText(loadPageText(pendingPage.key));
-      setPageCtx(pendingPage);
-      setPageOrigin(origin ?? null);
+      // plantilla elegida por la primera persona que abre la página: queda registrada y las siguientes no vuelven a elegir
+      const ctx = pendingPage;
       setPendingPage(null);
-      setPageMessage('Plantilla de la galería: guarda una copia en la carpeta de la página para que el maquetador la ajuste.');
-      setAutoOpenWrite(true);
-      setMode(AppMode.MAPPING);
+      setIsLoading(true);
+      void (async () => {
+        try {
+          const source: TemplateSource | null = origin
+            ? { kind: 'galeria', name: origin.name, idmlFileId: origin.idmlFileId, designcraftFileId: origin.designcraftFileId, category: selectedCategoryName }
+            : null;
+          const remote = await pagesApi.putPage(ctx.key, {
+            edition_folder_id: ctx.editionId, page_folder_id: ctx.pageFolderId, ...(source ? { template_source: source } : {}), con_aviso: false,
+          });
+          await finishOpenPage({ ctx, remote, result: { stories: selectedStories, spreads: selectedSpreads }, templateName: selectedTemplateName, category: ctx.editionName, candidate: null, message: null });
+        } catch (err) {
+          idmlEngine.setFitsScope(null);
+          setError(`No se pudo abrir la página: ${apiMsg(err)}`);
+        } finally {
+          setIsLoading(false);
+        }
+      })();
       return;
     }
     setTemplateName(selectedTemplateName);
@@ -465,6 +628,22 @@ const App = () => {
             <button onClick={() => setConvertWarnings([])} className="text-amber-600 hover:text-amber-900">×</button>
           </div>
         )}
+        {mode === AppMode.UPLOAD && layoutNotice && (
+          <div className="max-w-2xl mx-auto mb-4 bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm p-3 rounded-lg flex items-start gap-2" data-testid="layout-notice">
+            <span className="flex-1">{layoutNotice}</span>
+            <button onClick={() => setLayoutNotice(null)} className="text-emerald-600 hover:text-emerald-900">×</button>
+          </div>
+        )}
+        {mode === AppMode.LAYOUT && layoutCtx && (
+          <LayoutEditor
+            session={layoutCtx.session}
+            title={`${layoutCtx.page.name} · ${layoutCtx.edition.name}`}
+            baseName={layoutCtx.baseName}
+            adsFailed={layoutCtx.adsFailed}
+            onSave={saveLayout}
+            onExit={exitLayout}
+          />
+        )}
         {mode === AppMode.UPLOAD && (
           <>
             {showTemplateGallery && (storageMode === 'google' ? appConfig.google : appConfig.nextcloud) ? (
@@ -473,10 +652,11 @@ const App = () => {
                   ? appConfig.google!.templatesFolderId
                   : (appConfig.nextcloud?.templatesPath || appConfig.nextcloud?.templatesFolderId || '')}
                 onTemplateSelect={handleTemplateSelected}
-                context={pendingPage ? `Esta página (${pendingPage.pageFolderName}, ${pendingPage.editionName}) aún no tiene maquetación en su carpeta: elige una plantilla y luego guarda una copia en la carpeta.` : undefined}
+                context={layoutPick ? `Maquetar ${layoutPick.page.name} (${layoutPick.edition.name}): esta página aún no tiene plantilla; elige la base sobre la que colocar los avisos.` : pendingPage ? `Esta página (${pendingPage.pageFolderName}, ${pendingPage.editionName}) aún no tiene plantilla: elige una; quedará registrada para quien abra la página después.` : undefined}
                 onCancel={() => {
                   setShowTemplateGallery(false);
                   if (pendingPage) { setPendingPage(null); idmlEngine.setFitsScope(null); }
+                  setLayoutPick(null);
                 }}
               />
             ) : (
@@ -592,9 +772,11 @@ const App = () => {
                   </details>
                   {showPicker && (
                     <EditionPicker
+                      key={pickerKey}
                       rootFolderId={getEditionsRoot()!}
                       excluded={getExcludedSections()}
                       onOpen={handleOpenPage}
+                      onLayout={isMaquetador ? (p, e) => void startLayout(p, e) : undefined}
                       busy={isLoading}
                     />
                   )}
@@ -612,13 +794,12 @@ const App = () => {
             candidate={updateCandidate}
             checking={pageChecking}
             updating={pageUpdating}
-            savingCopy={pageSavingCopy}
-            canSaveCopy={!pageCtx.source && !!pageOrigin}
+            sync={pageSync}
+            galleryName={pageCtx.source ? null : templateName}
             message={pageMessage}
             report={layoutReport}
             onCheck={() => void checkPageUpdate(true)}
             onUpdate={handleUpdateLayout}
-            onSaveCopy={handleSavePageCopy}
             onDismissReport={() => setLayoutReport(null)}
           />
         )}
@@ -630,6 +811,8 @@ const App = () => {
               folio: folioFromPage(pageCtx.iso, pageCtx), names: pageExportNames(pageCtx.number, pageCtx.section),
             } : null}
             onPhotoLabels={labels => { photoLabelsRef.current = labels; }}
+            pageSync={pageCtx ? pageSync : null}
+            initialImages={pageImages}
             stories={stories}
             setStories={setStories}
             spreads={spreads}
@@ -638,7 +821,7 @@ const App = () => {
             setBatchText={setBatchText}
             templateName={templateName}
             templateCategory={templateCategory}
-            onResetTemplate={() => setMode(AppMode.UPLOAD)}
+            onResetTemplate={() => { if (pageCtx) leavePageFlow(); setMode(AppMode.UPLOAD); }}
             autoOpenWrite={autoOpenWrite}
           />
         )}

@@ -13,6 +13,7 @@ import {
   boxesAt, photoBoxAt, cycleSelect, boxKey, describeItem, boxArea, type PageBox,
 } from '../utils/pageEditor.ts';
 import { parseBatchText } from '../utils/tagUtils.ts';
+import { textHash } from '../utils/copyfit.ts';
 
 // --- contadores ---
 assert.deepEqual(countText('  hola  mundo \n'), { chars: 11, words: 2 });
@@ -471,3 +472,30 @@ console.log('gaps OK');
 }
 
 console.log('overlays OK');
+
+// --- DraftStore: bloqueos ajenos (solo lectura) y ajustes que llegan del servidor ---
+{
+  const st = new DraftStore({ TEXTO1: 'a', TEXTO2: 'b' });
+  let n1 = 0, n2 = 0, all = 0;
+  st.subscribe('TEXTO1', () => n1++); st.subscribe('TEXTO2', () => n2++); st.subscribeAll(() => all++);
+  assert.equal(st.lockedBy('TEXTO1'), null);
+  st.setLocks({ TEXTO1: 'Ana' });
+  assert.equal(st.lockedBy('TEXTO1'), 'Ana'); assert.equal(st.lockedBy('TEXTO2'), null);
+  assert.deepEqual([n1, n2, all], [1, 0, 1], 'solo se avisa a la nota que cambió');
+  st.setLocks({ TEXTO1: 'Ana' });
+  assert.deepEqual([n1, n2, all], [1, 0, 1], 'mismo bloqueo: sin avisos');
+  st.setLocks({ TEXTO2: 'Beto' });
+  assert.deepEqual([n1, n2], [2, 1]); assert.equal(st.lockedBy('TEXTO1'), null);
+  st.setLocks({});
+  assert.equal(st.lockedBy('TEXTO2'), null);
+  // ajuste remoto: se carga sin volver a guardarlo
+  let saved = 0; st.onFitsChange = () => saved++;
+  st.set('TEXTO1', 'texto nuevo');
+  st.loadFit('TEXTO1', { hash: textHash('texto nuevo'), tracking: { 0: -5 } } as any);
+  assert.ok(st.getFit('TEXTO1'), 'el ajuste remoto vale para su texto');
+  assert.equal(saved, 0, 'loadFit no dispara onFitsChange');
+  st.loadFit('TEXTO1', null);
+  assert.equal(st.getFit('TEXTO1'), null);
+  assert.equal(saved, 0);
+}
+console.log('DraftStore locks OK');

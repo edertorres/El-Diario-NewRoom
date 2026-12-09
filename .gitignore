@@ -49,3 +49,6 @@ env/
 preview-service/temp/
 preview-service/venv/
 preview-service/.venv/
+
+# Datos del servicio de páginas (fotos subidas)
+preview-service/uploads/

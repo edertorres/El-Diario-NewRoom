@@ -41,6 +41,9 @@ RUN fc-cache -f
 # Código del servicio
 COPY *.py ./
 
+# Datos persistentes (volúmenes en producción): base de páginas y fotos subidas
+RUN mkdir -p /app/database /app/uploads/pages
+
 EXPOSE 8000
 
 CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]
